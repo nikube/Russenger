@@ -851,6 +851,13 @@ impl Store {
                     reply_ts: f(ev, "replyToTs"),
                     ..Default::default()
                 };
+                // A message already stored keeps its time: one delivered a second time (after a
+                // reconnect, or resent because it could not be decrypted) carries the time of that
+                // delivery, and would jump to the end of the chat, replace the chat list preview
+                // and notify again.
+                if let Some(first) = self.db.as_ref().and_then(|db| db.message_ts(&m.id)).filter(|first| *first > 0.0 && *first < m.ts) {
+                    m.ts = first;
+                }
                 if !m.system && !m.sender.is_empty() {
                     self.upsert_participant_mem(&thread, &m.sender, "");
                 }
@@ -1537,6 +1544,24 @@ mod tests {
         let expected: Vec<_> = ["older".to_owned(), "old".to_owned()].into_iter()
             .chain((0..2 * PAGE + 2).map(|i| format!("gallery#{i:04}"))).collect();
         assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn a_message_delivered_again_keeps_its_place() {
+        let mut st = Store::with_db(Some(Db::open_memory().unwrap()));
+        st.self_id = "me".into();
+        st.apply(&json!({"type": "thread", "id": "e:1", "name": "A", "snippet": "", "lastActivity": 1.0, "unread": false, "e2ee": true}));
+        st.ensure_loaded("e:1");
+        st.apply(&json!({"type": "message", "id": "old", "thread": "e:1", "sender": "1", "text": "old", "ts": 1000.0, "live": true}));
+        st.apply(&json!({"type": "message", "id": "new", "thread": "e:1", "sender": "1", "text": "new", "ts": 5000.0, "live": true}));
+        st.notifications.clear();
+        st.threads.get_mut("e:1").unwrap().read_up_to = 5000.0;
+        st.apply(&json!({"type": "message", "id": "old", "thread": "e:1", "sender": "1", "text": "old", "ts": 9000.0, "live": true}));
+        let ids: Vec<_> = st.messages["e:1"].iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["old", "new"]);
+        assert_eq!(st.db.as_ref().unwrap().message_ts("old"), Some(1000.0));
+        assert_eq!(st.threads["e:1"].snippet, "new");
+        assert!(st.notifications.is_empty());
     }
 
     #[test]

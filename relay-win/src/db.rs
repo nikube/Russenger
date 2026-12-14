@@ -49,6 +49,18 @@ impl Db {
         // pictures are no longer kept on disk: forget rows that pointed into the old cache so the
         // messages fetch a fresh picture link from Facebook when they are opened again
         let _ = conn.execute("DELETE FROM media WHERE ref LIKE '%media-cache%'", []);
+        // One-time repair: encrypted messages that were delivered a second time used to take the
+        // time of that delivery and jump to the end of their chat. Their id holds the time they
+        // were written (milliseconds << 22), so the ones moved by hours go back to their place.
+        if conn.query_row("SELECT 1 FROM settings WHERE key='ts_repair_1'", [], |_| Ok(())).is_err() {
+            let _ = conn.execute(
+                "UPDATE messages SET ts = (CAST(id AS INTEGER) >> 22)
+                 WHERE thread LIKE 'e:%' AND length(id)=19 AND id NOT GLOB '*[^0-9]*'
+                   AND ts - (CAST(id AS INTEGER) >> 22) > 6*3600*1000",
+                [],
+            );
+            let _ = conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('ts_repair_1','1')", []);
+        }
         // columns added later (errors = column already there)
         for sql in [
             "ALTER TABLE messages ADD COLUMN reply_id TEXT",
@@ -201,6 +213,9 @@ impl Db {
     }
     pub fn edit_message(&self, id: &str, text: &str) {
         let _ = self.conn.execute("UPDATE messages SET text=?2 WHERE id=?1", params![id, text]);
+    }
+    pub fn message_ts(&self, id: &str) -> Option<f64> {
+        self.conn.query_row("SELECT ts FROM messages WHERE id=?1", params![id], |r| r.get(0)).ok()
     }
     pub fn message_thread(&self, id: &str) -> Option<String> {
         self.conn.query_row("SELECT thread FROM messages WHERE id=?1", params![id], |r| r.get(0)).ok()
