@@ -147,7 +147,7 @@ fn main() -> eframe::Result {
         notify::register_app_id();
         // a demo run (screenshots, tests) must not repoint the Start menu shortcut and the
         // russenger:// handler at whichever build happens to be running
-        if !args.iter().any(|a| a.starts_with("--demo")) {
+        if !args.iter().any(|a| a == "--demo") {
             notify::ensure_shortcut();
             notify::register_protocol();
         }

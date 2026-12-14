@@ -187,7 +187,35 @@ pub fn toast_for(title: &str, body: &str, tag: &str, thread: &str) {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let _ = cmd.spawn();
+    run_in_order(cmd);
+}
+
+/// Run the notification scripts one at a time, in order: PowerShell starts in anything from a
+/// fraction of a second to several, so two running at once could finish out of order and leave the
+/// older text on screen (a toast replaces the earlier one with the same tag), or show a toast
+/// after the history was cleared.
+fn run_in_order(cmd: Command) {
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<Command>> = std::sync::OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Command>();
+        std::thread::spawn(move || {
+            for mut cmd in rx {
+                let Ok(mut child) = cmd.spawn() else { continue };
+                // a stuck PowerShell must not hold back every later notification
+                let started = std::time::Instant::now();
+                while matches!(child.try_wait(), Ok(None)) {
+                    if started.elapsed() > std::time::Duration::from_secs(20) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        });
+        tx
+    });
+    let _ = queue.send(cmd);
 }
 
 /// Open a web link in the default browser. Only http(s) is ever handed to the shell: a link
@@ -255,7 +283,7 @@ pub fn clear_notifications() {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let _ = cmd.spawn();
+    run_in_order(cmd);
 }
 
 pub fn test_notification(_ctx: &eframe::egui::Context) {
@@ -266,12 +294,20 @@ pub fn test_notification(_ctx: &eframe::egui::Context) {
 /// Play a video or audio file/URL in the small built-in player window.
 pub fn play(target: &str) {
     // only Meta's media hosts play in the built-in WebView; any other link goes to the browser
-    if target.starts_with("http") && !crate::cache::meta_media_url(target) {
-        return open_url(target);
-    }
-    // a message must not make the player load a file:// URL or a network share
-    if target.starts_with("file:") || target.starts_with("\\\\") || target.starts_with("//") {
-        return;
+    if target.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("http")) {
+        if !crate::cache::meta_media_url(target) {
+            return open_url(target);
+        }
+    } else {
+        // anything else must be a file this app saved itself: a message must never make the
+        // player open another local file, a file:// URL or a network share
+        let inside = |dir: std::path::PathBuf| match (std::path::Path::new(target).canonicalize(), dir.canonicalize()) {
+            (Ok(file), Ok(dir)) => file.is_file() && file.starts_with(dir),
+            _ => false,
+        };
+        if !(inside(crate::cache::cache_dir()) || inside(crate::cache::e2ee_dir())) {
+            return;
+        }
     }
     let player = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("russenger-player.exe")));
     match player.filter(|p| p.exists()) {

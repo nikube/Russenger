@@ -91,7 +91,8 @@ pub fn body(ui: &egui::Ui, size: f32) -> FontId {
 
 pub fn set_text_scale(ctx: &egui::Context, scale: f32) {
     ctx.data_mut(|data| data.insert_temp(egui::Id::new("text_scale"), scale));
-    ctx.style_mut(|style| {
+    // both the dark and the light style: switching theme must keep the text size
+    ctx.all_styles_mut(|style| {
         style.text_styles = egui::Style::default().text_styles;
         for font in style.text_styles.values_mut() {
             font.size *= scale;

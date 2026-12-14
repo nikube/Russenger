@@ -207,14 +207,17 @@ impl Db {
     }
     /// An unsent message stays as a "deleted" line; its extra gallery parts, media and reactions go.
     pub fn delete_message(&self, id: &str, placeholder: &str) {
-        let prefix = format!("{id}#%");
+        // "_" and "%" are ordinary characters of an id, not wildcards
+        let prefix = format!("{}#%", id.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        let thumb = format!("{id}~t");
         let _ = self.conn.execute(
             "UPDATE messages SET text=?2, system=1, media_kind=NULL, media_ref=NULL, reply_text=NULL, reply_id=NULL, reply_ts=NULL WHERE id=?1",
             params![id, placeholder],
         );
-        let _ = self.conn.execute("DELETE FROM messages WHERE id LIKE ?1", params![prefix]);
-        let _ = self.conn.execute("DELETE FROM media WHERE id=?1 OR id LIKE ?2", params![id, prefix]);
-        let _ = self.conn.execute("DELETE FROM reactions WHERE msg=?1 OR msg LIKE ?2", params![id, prefix]);
+        let _ = self.conn.execute("DELETE FROM messages WHERE id LIKE ?1 ESCAPE '\\'", params![prefix]);
+        let _ = self.conn.execute("DELETE FROM media WHERE id=?1 OR id=?3 OR id LIKE ?2 ESCAPE '\\'", params![id, prefix, thumb]);
+        let _ = self.conn.execute("DELETE FROM links WHERE id=?1 OR id LIKE ?2 ESCAPE '\\'", params![id, prefix]);
+        let _ = self.conn.execute("DELETE FROM reactions WHERE msg=?1 OR msg LIKE ?2 ESCAPE '\\'", params![id, prefix]);
     }
     /// Remember (or, with an empty emoji, forget) one person's reaction to a message.
     pub fn set_reaction(&self, msg: &str, actor: &str, emoji: &str) {

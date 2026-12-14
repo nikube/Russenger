@@ -397,7 +397,12 @@ fn fetch_with_timeout(url: &str, max: u64, timeout: Duration) -> Result<Vec<u8>,
 
 // Spool large downloads directly to the destination filesystem for an atomic rename.
 fn download_file(url: &str, max: u64, mut file: tempfile::NamedTempFile, default_ext: &str) -> Result<(tempfile::NamedTempFile, String), String> {
-    let resp = ureq::get(url).timeout(Duration::from_secs(120)).call().map_err(|e| e.to_string())?;
+    // a Meta media link that redirects is not followed: it could lead to any host
+    let agent = ureq::builder().redirects(if meta_media_url(url) { 0 } else { 5 }).build();
+    let resp = agent.get(url).timeout(Duration::from_secs(120)).call().map_err(|e| e.to_string())?;
+    if resp.status() >= 300 {
+        return Err(format!("unexpected status {}", resp.status()));
+    }
     let mut reader = std::io::BufReader::new(resp.into_reader().take(max + 1));
     let ext = ext_of(reader.fill_buf().map_err(|e| e.to_string())?, url, default_ext);
     let size = std::io::copy(&mut reader, file.as_file_mut()).map_err(|e| e.to_string())?;
@@ -713,9 +718,12 @@ pub fn decode_image(bytes: &[u8]) -> Result<image::RgbaImage, String> {
 /// Is this an https link to one of Meta's media hosts? Only those are fetched and played in-app.
 pub fn meta_media_url(u: &str) -> bool {
     let host = u.strip_prefix("https://").and_then(|r| r.split(['/', '\\', '?', '#']).next()).unwrap_or("");
+    // not *.facebook.com: its link redirector (l.facebook.com) would lead anywhere
     host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
         && !host.contains("..")
-        && [".fbcdn.net", ".fbsbx.com", ".facebook.com"].iter().any(|s| host.len() > s.len() && host.ends_with(s))
+        && !host.starts_with(['.', '-'])
+        && !u.chars().any(|c| c.is_control() || c == ' ')
+        && [".fbcdn.net", ".fbsbx.com"].iter().any(|s| host.len() > s.len() && host.ends_with(s))
 }
 
 #[cfg(test)]
@@ -729,6 +737,9 @@ fn meta_media_url_rejects_other_hosts() {
         "https://fbcdn.net.evil.example/a.mp4",
         "https://evil.example\\.fbcdn.net/x",
         "https://.fbcdn.net/x",
+        "https://.a.fbcdn.net/x",
+        "https://l.facebook.com/l.php?u=https%3A%2F%2Fevil.example",
+        "https://x.fbcdn.net/a\nb",
         "https://x.fbcdn.net:444/x",
         "file://host/share/a.html",
     ] {

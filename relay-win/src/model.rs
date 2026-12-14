@@ -1092,19 +1092,22 @@ impl Store {
                 if let Some(db) = &self.db {
                     db.delete_message(&id, placeholder);
                 }
-                self.media.retain(|k, _| k != &id && !k.starts_with(&prefix));
+                let thumb = format!("{id}~t");
+                self.media.retain(|k, _| k != &id && k != &thumb && !k.starts_with(&prefix));
+                self.links.retain(|k, _| k != &id && !k.starts_with(&prefix));
                 for list in self.messages.values_mut() {
                     list.retain(|m| !m.id.starts_with(&prefix));
                     if let Some(m) = list.iter_mut().find(|m| m.id == id) {
                         *m = Message { id: id.clone(), sender: std::mem::take(&mut m.sender), text: placeholder.into(), ts: m.ts, system: true, ..Default::default() };
                     }
                 }
-                // the chat list preview follows: it must not keep the unsent text
+                // the chat list preview follows when the unsent message was the one it showed:
+                // the newest stored message, and not older than what the server last reported
                 let last = thread.as_ref().and_then(|th| self.db.as_ref()?.load_messages(th, 1).pop());
                 if let (Some(th), Some(last)) = (thread, last) {
                     let snippet = self.preview_text(&th, &last.sender, &last.text);
                     if let Some(t) = self.threads.get_mut(&th) {
-                        if !last.text.is_empty() {
+                        if last.id == id && last.ts + 999.0 >= t.last_activity {
                             t.snippet = snippet;
                             if let Some(db) = &self.db {
                                 db.save_thread(t);

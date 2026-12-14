@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"context"
 	"errors"
 	"fmt"
@@ -1380,17 +1381,9 @@ func safeExt(ext string) string {
 func saveMedia(id, ext string, data []byte) string {
 	mdir := filepath.Join(dataDir(), "media")
 	_ = os.MkdirAll(mdir, 0o700)
-	// the id comes from the sender: keep letters, digits, "_" and "-", cap the length, and
-	// prefix it so the name is never empty nor a Windows device name (NUL, CON, ...)
-	safe := "m_" + strings.Map(func(r rune) rune {
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' {
-			return r
-		}
-		return '_'
-	}, id)
-	if len(safe) > 120 {
-		safe = safe[:120]
-	}
+	// the id comes from the sender: its hash gives a fixed-length, safe name that no other id
+	// can be crafted to collide with
+	safe := fmt.Sprintf("m_%x", sha256.Sum256([]byte(id)))
 	p := filepath.Join(mdir, safe+"."+safeExt(ext))
 	if err := os.WriteFile(p, data, 0o600); err != nil {
 		log.Warn().Err(err).Msg("save media failed")

@@ -2559,6 +2559,14 @@ impl App {
     /// A picture on the clipboard (and no text) becomes a file waiting for "send?".
     fn paste_clipboard_image(&mut self, thread: String) {
         let Ok(mut cb) = arboard::Clipboard::new() else { return };
+        // files copied in the file manager
+        if let Ok(files) = cb.get().file_list() {
+            let files: Vec<_> = files.into_iter().filter(|path| path.is_file()).map(|path| (path, false)).collect();
+            if !files.is_empty() {
+                self.outgoing = Some(OutgoingFiles { thread, files });
+                return;
+            }
+        }
         if cb.get_text().map(|t| !t.is_empty()).unwrap_or(false) {
             return; // text paste is handled by the text box
         }
@@ -3673,7 +3681,7 @@ impl App {
                                         .unwrap_or((total, total));
                                     let can_paste = arboard::Clipboard::new()
                                         .ok()
-                                        .map(|mut cb| cb.get_text().map(|t| !t.is_empty()).unwrap_or(false) || cb.get_image().is_ok())
+                                        .map(|mut cb| cb.get_text().map(|t| !t.is_empty()).unwrap_or(false) || cb.get_image().is_ok() || cb.get().file_list().is_ok_and(|f| !f.is_empty()))
                                         .unwrap_or(false);
                                     self.composer_menu = Some((pt, c_min, c_max, can_paste));
                                     self.focus_input = true;
@@ -4056,6 +4064,9 @@ impl App {
                         m.sender.hash(&mut h);
                         m.media_kind.hash(&mut h);
                         m.media_ref.hash(&mut h);
+                        if m.media_kind.as_deref() == Some("video") {
+                            self.store.media.contains_key(&format!("{}~t", m.id)).hash(&mut h); // its preview picture changes the height
+                        }
                         m.reply_text.hash(&mut h);
                         m.reply_id.hash(&mut h);
                         m.reactions.len().hash(&mut h);
@@ -4639,14 +4650,35 @@ impl App {
                                         ui.label(RichText::new(tr!("Không tải được ảnh", "Could not load image")).font(theme::body(ui, 12.5)).color(time_col));
                                     }
                                 }
-                            } else if let Some(thumb) = self.store.media.get(&format!("{}~t", m.id)).map(|(_, t)| t).filter(|t| m.media_kind.as_deref() == Some("video") && crate::cache::exists(t) && crate::cache::exists(r)) {
-                                let max_size = Vec2::new(280.0_f32.min(ui.available_width()), 320.0);
-                                let resp = ui.add(egui::Image::new(media_uri(thumb)).fit_to_original_size(4.0).max_size(max_size).corner_radius(CornerRadius::same(10)).sense(Sense::click()));
-                                let c = resp.rect.center();
-                                ui.painter().circle_filled(c, 22.0, Color32::from_black_alpha(150));
-                                let tri = vec![c + Vec2::new(-7.0, -10.0), c + Vec2::new(11.0, 0.0), c + Vec2::new(-7.0, 10.0)];
-                                ui.painter().add(egui::Shape::convex_polygon(tri, Color32::WHITE, egui::Stroke::NONE));
-                                hits.push((resp.rect, Hit::Play(r.clone())));
+                            } else if let Some(thumb) = (m.media_kind.as_deref() == Some("video")).then(|| self.store.media.get(&format!("{}~t", m.id))).flatten()
+                                .map(|(_, t)| t).filter(|t| crate::cache::exists(t) && crate::cache::exists(r))
+                            {
+                                // a video with a known preview picture: the picture with a play mark on top
+                                let max_size = Vec2::new(280.0_f32.min(ui.available_width()).max(1.0), 320.0);
+                                let corner = CornerRadius::same(10);
+                                match egui::Image::new(media_uri(thumb)).load_for_size(ui.ctx(), max_size) {
+                                    Ok(egui::load::TexturePoll::Ready { texture }) => {
+                                        // previews of encrypted videos are tiny: scale them up to the usual width
+                                        let scale = (max_size.x / texture.size.x.max(1.0)).min(max_size.y / texture.size.y.max(1.0));
+                                        let (img_rect, resp) = ui.allocate_exact_size(texture.size * scale, Sense::click());
+                                        egui::Image::from_texture(texture).maintain_aspect_ratio(false).corner_radius(corner).paint_at(ui, img_rect);
+                                        let c = img_rect.center();
+                                        ui.painter().circle_filled(c, 22.0, Color32::from_black_alpha(150));
+                                        let tri = vec![c + Vec2::new(-7.0, -10.0), c + Vec2::new(11.0, 0.0), c + Vec2::new(-7.0, 10.0)];
+                                        ui.painter().add(egui::Shape::convex_polygon(tri, Color32::WHITE, egui::Stroke::NONE));
+                                        hits.push((resp.rect, Hit::Play(r.clone())));
+                                    }
+                                    Ok(egui::load::TexturePoll::Pending { .. }) => {
+                                        pending_media = true;
+                                        let (img_rect, _) = ui.allocate_exact_size(Vec2::new(200.0_f32.min(max_size.x), 150.0), Sense::hover());
+                                        ui.painter().rect_filled(img_rect, corner, Color32::from_black_alpha(38));
+                                        ui.put(egui::Rect::from_center_size(img_rect.center(), Vec2::splat(20.0)), egui::Spinner::new().size(18.0));
+                                    }
+                                    Err(_) => {
+                                        let b = ui.button(tr!("▶ Phát video", "▶ Play video"));
+                                        hits.push((b.rect, Hit::Play(r.clone())));
+                                    }
+                                }
                             } else if let Some(kind) = &m.media_kind {
                                 let label = match kind.as_str() {
                                     "video" => tr!("▶ Phát video", "▶ Play video"),
