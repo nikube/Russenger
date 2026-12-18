@@ -715,7 +715,8 @@ impl Store {
             }
             "historyPage" => {
                 self.history_busy = false;
-                if ev["older"].as_bool() != Some(false) && !b(ev, "hasMore") {
+                // "openSegment": only the encrypted archive ended, older plain messages remain.
+                if ev["older"].as_bool() != Some(false) && !b(ev, "hasMore") && !b(ev, "openSegment") {
                     self.history_done.insert(self.canonical_thread(&s(ev, "thread")));
                 }
             }
@@ -1621,6 +1622,8 @@ mod tests {
             ..Default::default()
         });
         st.apply(&json!({"type": "historyPage", "thread": "t1", "hasMore": false, "older": false}));
+        assert!(!st.history_done.contains("t1"));
+        st.apply(&json!({"type": "historyPage", "thread": "t1", "hasMore": false, "older": true, "openSegment": true}));
         assert!(!st.history_done.contains("t1"));
         st.apply(&json!({"type": "historyPage", "thread": "t1", "hasMore": false, "older": true}));
 

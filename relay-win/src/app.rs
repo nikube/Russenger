@@ -170,6 +170,8 @@ struct OlderHistoryCursor {
     open_ts: i64,
     open_exhausted: bool,
     encrypted_before: i64,
+    /// The encrypted archive ended, but an older plain segment is left to page through.
+    encrypted_exhausted: bool,
 }
 
 impl OlderHistoryCursor {
@@ -1647,9 +1649,15 @@ impl App {
                     if ev["type"] == "historyPage" && ev["older"].as_bool() != Some(false) {
                         if let Some(thread) = ev["thread"].as_str() {
                             self.older_loading.remove(thread);
+                            let cursor = self.older_history_cursors.entry(thread.to_owned()).or_default();
                             if let Some(before) = ev["before"].as_i64().filter(|before| *before > 0) {
-                                let cursor = self.older_history_cursors.entry(thread.to_owned()).or_default();
                                 cursor.encrypted_before = before;
+                            }
+                            if ev["openSegment"].as_bool() == Some(true) && ev["hasMore"].as_bool() != Some(true) {
+                                // Continue on the plain thread, from its newest message down.
+                                cursor.encrypted_exhausted = true;
+                                cursor.open_id.clear();
+                                cursor.open_ts = cursor.encrypted_before;
                             }
                         }
                     }
@@ -2027,6 +2035,7 @@ impl App {
 
     fn encrypted_history_available(&self, thread: &str) -> bool {
         thread.starts_with("e:") && self.store.history_state == "restored"
+            && !self.older_history_cursors.get(thread).is_some_and(|cursor| cursor.encrypted_exhausted)
     }
 
     fn remote_history_available(&self, thread: &str) -> bool {

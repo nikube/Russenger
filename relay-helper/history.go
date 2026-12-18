@@ -374,11 +374,14 @@ func fetchEncryptedHistoryPage(thread string, before int64, countLimit int, emit
 }
 
 func emitEncryptedHistoryPage(thread string, before int64, hasMore bool, count int, older bool) {
+	ev := map[string]any{"type": "historyPage", "thread": thread, "before": before, "hasMore": hasMore, "count": count, "older": older}
 	if !hasMore && getOpenThreadForE2EE(toInt64(strings.TrimPrefix(thread, "e:"))) != 0 {
 		// The older plaintext segment lives on a separate Lightspeed thread.
 		go loadEarlier(thread, "", before, false)
+		// Only the archive ended: the app pages through that segment with syncOpenHistory.
+		ev["openSegment"] = true
 	}
-	emit(map[string]any{"type": "historyPage", "thread": thread, "before": before, "hasMore": hasMore, "count": count, "older": older})
+	emit(ev)
 }
 
 // A user-facing history request walks up to three days. Attachment repairs
