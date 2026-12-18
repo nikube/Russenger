@@ -169,6 +169,9 @@ pub struct Store {
     pub history_busy: bool,
     /// Threads whose server history has no older messages left.
     pub history_done: std::collections::HashSet<String>,
+    /// Per thread, once a quoted message was opened further up: id of the oldest line of the
+    /// block that reaches the newest message without a gap. "Load earlier" continues from it.
+    history_floor: HashMap<String, String>,
     /// message id -> (kind, url or local path); media events can precede their message
     pub media: HashMap<String, (String, String)>,
     /// message id -> link card (events can precede their message, like media)
@@ -300,6 +303,9 @@ impl Store {
         self.merged_threads.insert(from.to_string(), to.to_string());
         if let Some(request) = self.pending_mutes.remove(from) {
             self.pending_mutes.entry(to.to_string()).or_insert(request);
+        }
+        if let Some(floor) = self.history_floor.remove(from) {
+            self.history_floor.insert(to.to_string(), floor);
         }
         if let Some(senders) = self.typing.remove(from) {
             let merged = self.typing.entry(to.to_string()).or_default();
@@ -530,11 +536,16 @@ impl Store {
         // Unconfirmed sends live only in memory. Confirmed rows can be paged back from SQLite.
         if self.db.is_some() {
             self.messages.retain(|thread, rows| selected == Some(thread.as_str()) || rows.iter().any(|m| m.pending));
+            self.history_floor.retain(|thread, _| self.messages.contains_key(thread));
         }
     }
 
     pub fn oldest_loaded_message(&self, thread: &str) -> Option<&Message> {
-        self.messages.get(thread)?.iter().find(|message| !message.pending)
+        let list = self.messages.get(thread)?;
+        // The lines loaded around a quoted message sit further up, with a gap below them.
+        self.history_floor.get(thread)
+            .and_then(|floor| list.iter().find(|message| message.id == *floor && !message.pending))
+            .or_else(|| list.iter().find(|message| !message.pending))
     }
 
     pub fn has_cached_earlier(&self, thread: &str) -> bool {
@@ -548,12 +559,28 @@ impl Store {
         let messages = self.db.as_ref()
             .map(|db| db.load_messages_earlier(thread, oldest, PAGE))
             .unwrap_or_default();
-        self.merge_cached_messages(thread, messages)
+        let first = messages.first().map(|message| message.id.clone());
+        let added = self.merge_cached_messages(thread, messages);
+        if self.history_floor.contains_key(thread) {
+            // The floor follows the page; once that page starts the list, the gap is closed.
+            let top = self.messages.get(thread).and_then(|list| list.iter().find(|message| !message.pending));
+            match first {
+                Some(first) if top.is_some_and(|top| top.id != first) => self.history_floor.insert(thread.to_string(), first),
+                _ => self.history_floor.remove(thread),
+            };
+        }
+        added
     }
 
     pub fn reveal_quoted_message(&mut self, thread: &str, reply: &Message) -> Option<String> {
         let id = reply.reply_id.clone().or_else(|| self.db.as_ref()?.unique_quoted_id(thread, reply, reply.reply_text.as_deref()?))?;
         if !self.messages.get(thread).is_some_and(|list| list.iter().any(|message| message.id == id)) {
+            // These lines are not joined to the ones already loaded: remember where those stop.
+            if !self.history_floor.contains_key(thread) {
+                if let Some(oldest) = self.oldest_loaded_message(thread).map(|message| message.id.clone()) {
+                    self.history_floor.insert(thread.to_string(), oldest);
+                }
+            }
             let db = self.db.as_ref()?;
             let original = db.load_message(thread, &id)?;
             let mut messages = db.load_messages_before(thread, original.ts, PAGE / 2);
@@ -1647,6 +1674,23 @@ mod tests {
         st.apply(&msg("locked", false));
         st.apply(&msg("locked", true));
         assert_eq!(st.notifications.len(), 2);
+    }
+
+    #[test]
+    fn opening_an_old_quote_leaves_no_gap_for_load_earlier() {
+        let mut st = Store::with_db(Some(Db::open_memory().unwrap()));
+        for i in 0..3 * PAGE {
+            st.apply(&json!({"type": "message", "thread": "1", "id": format!("m{i:04}"), "text": "x", "ts": 1_000 * (i + 1)}));
+        }
+        st.ensure_loaded("1");
+        let reply = Message { reply_id: Some("m0005".into()), ..Default::default() };
+        assert_eq!(st.reveal_quoted_message("1", &reply).as_deref(), Some("m0005"));
+        assert_eq!(st.oldest_loaded_message("1").unwrap().id, format!("m{:04}", 2 * PAGE));
+        while st.has_cached_earlier("1") {
+            st.load_cached_earlier("1");
+        }
+        assert_eq!(st.messages["1"].len(), 3 * PAGE);
+        assert_eq!(st.oldest_loaded_message("1").unwrap().id, "m0000");
     }
 
     #[test]
