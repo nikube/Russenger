@@ -1477,7 +1477,7 @@ func handleFBMessage(e *events.FBMessage) {
 	unread := !e.Info.IsFromMe && !(wm.readUpTo > 0 && tsMs <= wm.readUpTo+999)
 
 	thEv := map[string]any{
-		"type": "thread", "id": thread, "name": name,
+		"type": "thread", "id": thread, "name": name, "msgId": e.Info.ID,
 		"snippet": ext.text, "lastActivity": ts, "unread": unread, "e2ee": true,
 	}
 	if wm.readUpTo > 0 {

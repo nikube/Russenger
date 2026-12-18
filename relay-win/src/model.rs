@@ -126,6 +126,8 @@ pub struct Upload {
 
 pub const PAGE: usize = 200;
 pub const DAY_MS: f64 = 86_400_000.0;
+/// Older than this, a message flagged live is a replay and gets no toast.
+const NOTIFY_MAX_AGE_MS: f64 = 10.0 * 60_000.0;
 const TYPING_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Placeholder texts the helper uses for attachment-only messages.
@@ -660,6 +662,18 @@ impl Store {
                 self.presence.insert(s(ev, "id"), b(ev, "online"));
             }
             "thread" => {
+                // The row sent along with an encrypted message that is delivered a second time
+                // carries the time of that delivery: give it the time the message is stored under,
+                // or an old line becomes the preview and the chat jumps to the top of the list.
+                let first = opt(ev, "msgId")
+                    .and_then(|id| self.db.as_ref()?.message_ts(&id))
+                    .filter(|first| *first > 0.0 && *first < f(ev, "lastActivity"));
+                let redelivered = first.map(|first| {
+                    let mut row = ev.clone();
+                    row["lastActivity"] = first.into();
+                    row
+                });
+                let ev = redelivered.as_ref().unwrap_or(ev);
                 let raw_id = s(ev, "id");
                 let id = if raw_id.starts_with("e:") {
                     let plain = raw_id.trim_start_matches("e:").to_string();
@@ -950,7 +964,10 @@ impl Store {
                                 db.save_thread(t);
                             }
                         }
-                        if !muted && notify_message {
+                        // The socket replays the backlog as "live" after a long sleep or disconnect:
+                        // those still count as unread, but a toast for an old message is noise.
+                        let stale = msg_ts > 0.0 && msg_ts < chrono::Utc::now().timestamp_millis() as f64 - NOTIFY_MAX_AGE_MS;
+                        if !muted && notify_message && !stale {
                             let title = self
                                 .threads
                                 .get(&thread)
@@ -1556,6 +1573,9 @@ mod tests {
         st.apply(&json!({"type": "message", "id": "new", "thread": "e:1", "sender": "1", "text": "new", "ts": 5000.0, "live": true}));
         st.notifications.clear();
         st.threads.get_mut("e:1").unwrap().read_up_to = 5000.0;
+        st.apply(&json!({"type": "thread", "id": "e:1", "msgId": "old", "snippet": "old", "lastActivity": 9000.0, "unread": true, "e2ee": true}));
+        assert_eq!(st.threads["e:1"].last_activity, 5000.0);
+        assert!(!st.threads["e:1"].unread);
         st.apply(&json!({"type": "message", "id": "old", "thread": "e:1", "sender": "1", "text": "old", "ts": 9000.0, "live": true}));
         let ids: Vec<_> = st.messages["e:1"].iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["old", "new"]);
@@ -1628,6 +1648,7 @@ mod tests {
         store.apply(&json!({ "type": "thread", "id": "chat", "name": "Chat" }));
         store.apply(&json!({ "type": "thread", "id": "muted", "name": "Muted", "muted": true }));
 
+        let now = chrono::Utc::now().timestamp_millis() as f64;
         for (id, thread, sender, live) in [
             ("attachment", "chat", "other", true),
             ("history", "chat", "other", false),
@@ -1636,9 +1657,14 @@ mod tests {
         ] {
             store.apply(&json!({
                 "type": "message", "id": id, "thread": thread, "sender": sender,
-                "text": "", "ts": 1000.0, "live": live
+                "text": "", "ts": now, "live": live
             }));
         }
+        // replayed backlog: flagged live, but an hour old
+        store.apply(&json!({
+            "type": "message", "id": "replayed", "thread": "chat", "sender": "other",
+            "text": "old", "ts": now - 3_600_000.0, "live": true
+        }));
 
         assert_eq!(store.notifications.len(), 1);
         let (thread, title, preview) = &store.notifications[0];
