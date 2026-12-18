@@ -155,6 +155,8 @@ pub struct Store {
     pub presence: HashMap<String, bool>,
     /// (title, body) pairs produced by live incoming messages, drained by the UI for toasts
     pub notifications: Vec<(String, String, String)>,
+    /// Ids of the messages that already produced a toast, so one delivered again stays quiet.
+    notified: std::collections::HashSet<String>,
     /// stickers seen in chats, newest first: (sticker id, picture address)
     pub stickers: Vec<(String, String)>,
     /// per thread: time up to which the other person has read our messages
@@ -999,7 +1001,9 @@ impl Store {
                         // The socket replays the backlog as "live" after a long sleep or disconnect:
                         // those still count as unread, but a toast for an old message is noise.
                         let stale = msg_ts > 0.0 && msg_ts < chrono::Utc::now().timestamp_millis() as f64 - NOTIFY_MAX_AGE_MS;
-                        if !muted && notify_message && !stale {
+                        // Only an id that already had its toast is a duplicate: a line first stored
+                        // as the "could not be decrypted" placeholder was never announced.
+                        if !muted && notify_message && !stale && self.notified.insert(s(ev, "id")) {
                             let title = self
                                 .threads
                                 .get(&thread)
@@ -1628,6 +1632,21 @@ mod tests {
         assert_eq!(st.db.as_ref().unwrap().message_ts("old"), Some(1000.0));
         assert_eq!(st.threads["e:1"].snippet, "new");
         assert!(st.notifications.is_empty());
+    }
+
+    #[test]
+    fn a_message_delivered_again_notifies_once_unless_it_was_a_placeholder() {
+        let mut st = Store::with_db(Some(Db::open_memory().unwrap()));
+        st.self_id = "me".into();
+        let now = chrono::Utc::now().timestamp_millis() as f64;
+        let msg = |id: &str, live: bool| json!({"type": "message", "id": id, "thread": "e:1", "sender": "1", "text": "hi", "ts": now, "live": live});
+        st.apply(&msg("seen", true));
+        st.apply(&msg("seen", true));
+        assert_eq!(st.notifications.len(), 1);
+        // the helper stores an undecryptable message without a toast, then the resent one is live
+        st.apply(&msg("locked", false));
+        st.apply(&msg("locked", true));
+        assert_eq!(st.notifications.len(), 2);
     }
 
     #[test]
