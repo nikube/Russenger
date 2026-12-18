@@ -38,7 +38,7 @@ import (
 )
 
 var (
-	e2eeClient      *whatsmeow.Client
+	e2eeClient      atomic.Pointer[whatsmeow.Client] // set once by setupE2EE, read by every command
 	selfFBID        string
 	e2eeReady       atomic.Bool
 	e2eeOfflineSync atomic.Bool
@@ -154,8 +154,8 @@ func setupE2EE(ctx context.Context, fbid int64) error {
 		}
 		return true // we emit synchronously, so the message is safe to ack
 	})
-	e2eeClient = cli
-	if err := e2eeClient.Connect(); err != nil {
+	e2eeClient.Store(cli)
+	if err := cli.Connect(); err != nil {
 		return err
 	}
 	log.Info().Msg("✅ E2EE connected (encrypted personal chats)")
@@ -224,9 +224,9 @@ func reloadE2EE() {
 		emitConnectionError(httpclient.ErrTokenInvalidated)
 		os.Exit(1)
 	}
-	if e2eeClient != nil {
-		e2eeClient.Disconnect()
-		if err := e2eeClient.Connect(); err != nil {
+	if e2eeClient.Load() != nil {
+		e2eeClient.Load().Disconnect()
+		if err := e2eeClient.Load().Connect(); err != nil {
 			log.Warn().Err(err).Msg("E2EE reconnect after reload failed")
 		}
 	}
@@ -254,8 +254,8 @@ func fetchE2EEGroupInfo(jid types.JID) {
 	fetchedGroupsMu.Unlock()
 
 	for i := 0; i < 6; i++ {
-		if e2eeClient != nil && e2eeReady.Load() {
-			gi, err := e2eeClient.GetGroupInfo(context.Background(), jid)
+		if e2eeClient.Load() != nil && e2eeReady.Load() {
+			gi, err := e2eeClient.Load().GetGroupInfo(context.Background(), jid)
 			if err == nil && gi != nil {
 				thread := "e:" + jid.User
 				if gi.Name != "" {
@@ -297,8 +297,8 @@ func subscribePresence(fbid string) {
 
 	jid := types.JID{User: fbid, Server: types.MessengerServer}
 	for i := 0; i < 15; i++ {
-		if e2eeClient != nil && e2eeReady.Load() {
-			if err := e2eeClient.SubscribePresence(context.Background(), jid); err == nil {
+		if e2eeClient.Load() != nil && e2eeReady.Load() {
+			if err := e2eeClient.Load().SubscribePresence(context.Background(), jid); err == nil {
 				return
 			}
 		}
@@ -401,7 +401,7 @@ func cleanMessageIDs(ids []string) []string {
 }
 
 func markE2EERead(ctx context.Context, fbid string, msgIDs []string, sender string, tsMs int64) error {
-	if e2eeClient == nil || !e2eeReady.Load() {
+	if e2eeClient.Load() == nil || !e2eeReady.Load() {
 		return errors.New("encrypted messaging is disconnected")
 	}
 	chat := e2eeChatJID(fbid)
@@ -416,7 +416,7 @@ func markE2EERead(ctx context.Context, fbid string, msgIDs []string, sender stri
 	if tsMs <= 0 {
 		t = time.Now()
 	}
-	return e2eeClient.MarkRead(ctx, msgIDs, t, chat, snd)
+	return e2eeClient.Load().MarkRead(ctx, msgIDs, t, chat, snd)
 }
 
 func nextE2EEExtra() whatsmeow.SendRequestExtra {
@@ -426,7 +426,7 @@ func nextE2EEExtra() whatsmeow.SendRequestExtra {
 }
 
 func sendE2EEReaction(fbid, targetMsgID, emoji string, targetFromMe bool) error {
-	if e2eeClient == nil {
+	if e2eeClient.Load() == nil {
 		return fmt.Errorf("E2EE not connected yet")
 	}
 	targetMsgID = stripPartSuffix(targetMsgID)
@@ -449,12 +449,12 @@ func sendE2EEReaction(fbid, targetMsgID, emoji string, targetFromMe bool) error 
 			},
 		},
 	}
-	_, err := e2eeClient.SendFBMessage(context.Background(), chat, app, nil, nextE2EEExtra())
+	_, err := e2eeClient.Load().SendFBMessage(context.Background(), chat, app, nil, nextE2EEExtra())
 	return err
 }
 
 func sendE2EE(fbid, text, replyID, replySender, clientTag string, mentions []mentionSpan) {
-	if e2eeClient == nil {
+	if e2eeClient.Load() == nil {
 		emit(map[string]any{"type": "sendFailed", "thread": "e:" + fbid, "clientTag": clientTag, "msg": "E2EE not connected yet"})
 		return
 	}
@@ -512,7 +512,7 @@ func sendE2EE(fbid, text, replyID, replySender, clientTag string, mentions []men
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	extra := nextE2EEExtra()
-	resp, err := e2eeClient.SendFBMessage(ctx, jid, msg, meta, extra)
+	resp, err := e2eeClient.Load().SendFBMessage(ctx, jid, msg, meta, extra)
 	if err != nil {
 		log.Warn().Err(err).Msg("E2EE send failed")
 		emit(map[string]any{"type": "sendFailed", "thread": "e:" + fbid, "clientTag": clientTag, "msg": "E2EE send: " + err.Error()})
@@ -529,7 +529,7 @@ func sendE2EE(fbid, text, replyID, replySender, clientTag string, mentions []men
 }
 
 func sendE2EEMedia(ctx context.Context, clientTag, fbid, kind string, data []byte, mime, caption, fileName string, w, h int) error {
-	if e2eeClient == nil {
+	if e2eeClient.Load() == nil {
 		return fmt.Errorf("E2EE not connected yet")
 	}
 	var mediaType whatsmeow.MediaType
@@ -543,7 +543,7 @@ func sendE2EEMedia(ctx context.Context, clientTag, fbid, kind string, data []byt
 	default:
 		mediaType = whatsmeow.MediaDocument
 	}
-	uploaded, err := e2eeClient.Upload(ctx, data, mediaType)
+	uploaded, err := e2eeClient.Load().Upload(ctx, data, mediaType)
 	if err != nil {
 		return fmt.Errorf("upload: %w", err)
 	}
@@ -646,7 +646,7 @@ func sendE2EEMedia(ctx context.Context, clientTag, fbid, kind string, data []byt
 		},
 	}
 	jid := e2eeChatJID(fbid)
-	resp, err := e2eeClient.SendFBMessage(ctx, jid, app, nil, nextE2EEExtra())
+	resp, err := e2eeClient.Load().SendFBMessage(ctx, jid, app, nil, nextE2EEExtra())
 	if err != nil {
 		return err
 	}
@@ -687,7 +687,7 @@ func sendE2EEMedia(ctx context.Context, clientTag, fbid, kind string, data []byt
 }
 
 func sendE2EEEdit(fbid, msgID, text string) error {
-	if e2eeClient == nil {
+	if e2eeClient.Load() == nil {
 		return fmt.Errorf("E2EE not connected yet")
 	}
 	msgID = stripPartSuffix(msgID)
@@ -709,12 +709,12 @@ func sendE2EEEdit(fbid, msgID, text string) error {
 			},
 		},
 	}
-	_, err := e2eeClient.SendFBMessage(context.Background(), chat, app, nil, nextE2EEExtra())
+	_, err := e2eeClient.Load().SendFBMessage(context.Background(), chat, app, nil, nextE2EEExtra())
 	return err
 }
 
 func sendE2EEUnsend(fbid, msgID string) error {
-	if e2eeClient == nil {
+	if e2eeClient.Load() == nil {
 		return fmt.Errorf("E2EE not connected yet")
 	}
 	msgID = stripPartSuffix(msgID)
@@ -736,7 +736,7 @@ func sendE2EEUnsend(fbid, msgID string) error {
 			},
 		},
 	}
-	_, err := e2eeClient.SendFBMessage(context.Background(), chat, app, nil, nextE2EEExtra())
+	_, err := e2eeClient.Load().SendFBMessage(context.Background(), chat, app, nil, nextE2EEExtra())
 	return err
 }
 
@@ -840,7 +840,7 @@ func extractConsumerContent(rawContent *waConsumerApplication.ConsumerApplicatio
 				if err != nil {
 					return nil, "", err
 				}
-				data, err := e2eeClient.DownloadFB(context.Background(), overrideTransportIntegral(t.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaImage)
+				data, err := e2eeClient.Load().DownloadFB(context.Background(), overrideTransportIntegral(t.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaImage)
 				if err != nil {
 					return nil, "jpg", err
 				}
@@ -862,7 +862,7 @@ func extractConsumerContent(rawContent *waConsumerApplication.ConsumerApplicatio
 					return nil, "", err
 				}
 				*thumb = t.GetIntegral().GetTransport().GetAncillary().GetThumbnail().GetJPEGThumbnail()
-				data, err := e2eeClient.DownloadFB(context.Background(), overrideTransportIntegral(t.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaVideo)
+				data, err := e2eeClient.Load().DownloadFB(context.Background(), overrideTransportIntegral(t.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaVideo)
 				return data, "mp4", err
 			},
 		})
@@ -876,7 +876,7 @@ func extractConsumerContent(rawContent *waConsumerApplication.ConsumerApplicatio
 				if err != nil {
 					return nil, "", err
 				}
-				data, err := e2eeClient.DownloadFB(context.Background(), overrideTransportIntegral(t.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaAudio)
+				data, err := e2eeClient.Load().DownloadFB(context.Background(), overrideTransportIntegral(t.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaAudio)
 				return data, "m4a", err
 			},
 		})
@@ -897,7 +897,7 @@ func extractConsumerContent(rawContent *waConsumerApplication.ConsumerApplicatio
 					}
 					return data, sniffImageExt(data), nil
 				}
-				data, err := e2eeClient.DownloadFB(context.Background(), overrideTransportIntegral(t.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaImage)
+				data, err := e2eeClient.Load().DownloadFB(context.Background(), overrideTransportIntegral(t.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaImage)
 				if err != nil {
 					return data, "webp", err
 				}
@@ -919,7 +919,7 @@ func extractConsumerContent(rawContent *waConsumerApplication.ConsumerApplicatio
 				if err != nil {
 					return nil, "", err
 				}
-				data, err := e2eeClient.DownloadFB(context.Background(), overrideTransportIntegral(t.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaDocument)
+				data, err := e2eeClient.Load().DownloadFB(context.Background(), overrideTransportIntegral(t.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaDocument)
 				ext := "bin"
 				if i := strings.LastIndex(fn, "."); i >= 0 && i < len(fn)-1 {
 					ext = fn[i+1:]
@@ -942,7 +942,7 @@ func extractConsumerContent(rawContent *waConsumerApplication.ConsumerApplicatio
 					if err != nil {
 						return nil, "", err
 					}
-					data, err := e2eeClient.DownloadFB(context.Background(), overrideTransportIntegral(t.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaImage)
+					data, err := e2eeClient.Load().DownloadFB(context.Background(), overrideTransportIntegral(t.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaImage)
 					if err != nil {
 						return nil, "jpg", err
 					}
@@ -964,7 +964,7 @@ func extractConsumerContent(rawContent *waConsumerApplication.ConsumerApplicatio
 						return nil, "", err
 					}
 					*thumb = t.GetIntegral().GetTransport().GetAncillary().GetThumbnail().GetJPEGThumbnail()
-					data, err := e2eeClient.DownloadFB(context.Background(), overrideTransportIntegral(t.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaVideo)
+					data, err := e2eeClient.Load().DownloadFB(context.Background(), overrideTransportIntegral(t.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaVideo)
 					return data, "mp4", err
 				},
 			})
@@ -1029,7 +1029,7 @@ func extractArmadilloRaven(rm *waArmadilloApplication.Armadillo_Content_RavenMes
 				if err != nil {
 					return nil, "", err
 				}
-				data, err := e2eeClient.DownloadFB(context.Background(), overrideTransportIntegral(img.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaImage)
+				data, err := e2eeClient.Load().DownloadFB(context.Background(), overrideTransportIntegral(img.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaImage)
 				if err != nil {
 					return nil, "jpg", err
 				}
@@ -1045,7 +1045,7 @@ func extractArmadilloRaven(rm *waArmadilloApplication.Armadillo_Content_RavenMes
 				if err != nil {
 					return nil, "", err
 				}
-				data, err := e2eeClient.DownloadFB(context.Background(), overrideTransportIntegral(vid.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaVideo)
+				data, err := e2eeClient.Load().DownloadFB(context.Background(), overrideTransportIntegral(vid.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaVideo)
 				return data, "mp4", err
 			},
 		})
@@ -1109,7 +1109,7 @@ func extractArmadilloExtended(xma *waArmadilloXMA.ExtendedContentMessage, pathOv
 		}
 		inCopy := in
 		thumbDL = func() ([]byte, string, error) {
-			data, err := e2eeClient.DownloadFB(context.Background(), inCopy, whatsmeow.MediaImage)
+			data, err := e2eeClient.Load().DownloadFB(context.Background(), inCopy, whatsmeow.MediaImage)
 			if err != nil {
 				return nil, "jpg", err
 			}
@@ -1204,7 +1204,7 @@ func extractE2EE(e *events.FBMessage, pathOverrides ...map[string]string) extrac
 					out.media = append(out.media, e2eeMediaPart{
 						kind: "image", label: "📷 Photo",
 						dl: func() ([]byte, string, error) {
-							data, err := e2eeClient.DownloadFB(context.Background(), overrideTransportIntegral(imgTr.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaImage)
+							data, err := e2eeClient.Load().DownloadFB(context.Background(), overrideTransportIntegral(imgTr.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaImage)
 							if err != nil {
 								return nil, "jpg", err
 							}
@@ -1267,7 +1267,7 @@ func emitExtractedE2EE(thread, baseID, sender string, tsMs int64, live bool, ext
 					sem <- struct{}{}
 					defer func() { <-sem }()
 				}
-				if e2eeClient == nil {
+				if e2eeClient.Load() == nil {
 					return
 				}
 				data, fileExt, err := dl()
@@ -1305,7 +1305,7 @@ func emitExtractedE2EE(thread, baseID, sender string, tsMs int64, live bool, ext
 					sem <- struct{}{}
 					defer func() { <-sem }()
 				}
-				if e2eeClient == nil {
+				if e2eeClient.Load() == nil {
 					return
 				}
 				data, fileExt, err := dl()

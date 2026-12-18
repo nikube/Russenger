@@ -124,7 +124,7 @@ func restoreHistory(pin string) {
 		emitHistoryStatus("needPIN", "PIN gồm đúng 6 chữ số", nil)
 		return
 	}
-	if client == nil || e2eeClient == nil || e2eeClient.Store == nil {
+	if client == nil || e2eeClient.Load() == nil || e2eeClient.Load().Store == nil {
 		emitHistoryStatus("error", "kênh mã hóa chưa sẵn sàng, thử lại sau vài giây", nil)
 		return
 	}
@@ -167,7 +167,7 @@ func restoreHistory(pin string) {
 		fail(err)
 		return
 	}
-	enrollment, err := virtual.PrepareDevice(backup.ID, hc.RegistrationID, e2eeClient.Store.IdentityKey, epochs)
+	enrollment, err := virtual.PrepareDevice(backup.ID, hc.RegistrationID, e2eeClient.Load().Store.IdentityKey, epochs)
 	if err != nil {
 		fail(err)
 		return
