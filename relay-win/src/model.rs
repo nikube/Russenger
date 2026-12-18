@@ -162,6 +162,10 @@ pub struct Store {
     /// per thread: time up to which the other person has read our messages
     pub seen: std::collections::HashMap<String, f64>,
     pub db: Option<Db>,
+    /// Received messages not known to be on disk yet: written in the transaction still open, or
+    /// refused by the database. An encrypted message is delivered once, so they are kept to retry.
+    unsaved: Vec<(String, Message)>,
+    save_failed: bool,
     /// "" (unknown) | "none" | "needPIN" | "restored" | "error"
     pub history_state: String,
     pub history_error: Option<String>,
@@ -255,6 +259,21 @@ impl Store {
             db.commit();
         }
         st
+    }
+
+    /// Ends the transaction around a batch of events. False when received messages could not be
+    /// written: they stay in `unsaved` and are written again with the next batch.
+    pub fn commit(&mut self) -> bool {
+        let Some(db) = &self.db else { return true };
+        if self.save_failed {
+            // A failed commit may have rolled the whole batch back, so every kept line goes in again.
+            self.save_failed = self.unsaved.iter().filter(|(thread, m)| !db.save_message(thread, m)).count() > 0;
+        }
+        self.save_failed |= !db.commit();
+        if !self.save_failed {
+            self.unsaved.clear();
+        }
+        !self.save_failed
     }
 
     pub fn canonical_thread(&self, th: &str) -> String {
@@ -956,7 +975,11 @@ impl Store {
                 m.link = self.links.get(&m.id).cloned();
                 let from_other = !self.self_id.is_empty() && m.sender != self.self_id;
                 if let Some(db) = &self.db {
-                    db.save_message(&thread, &m);
+                    let saved = db.save_message(&thread, &m);
+                    if !saved || db.in_transaction() {
+                        self.save_failed |= !saved;
+                        self.unsaved.push((thread.clone(), m.clone()));
+                    }
                 }
                 let (live, text, sender, msg_ts) = (b(ev, "live"), m.text.clone(), m.sender.clone(), m.ts);
                 let notify_message = !m.system && !sender.is_empty();
@@ -1694,6 +1717,30 @@ mod tests {
         }
         assert_eq!(st.messages["1"].len(), 3 * PAGE);
         assert_eq!(st.oldest_loaded_message("1").unwrap().id, "m0000");
+    }
+
+    #[test]
+    fn a_message_that_could_not_be_written_is_written_again() {
+        let mut st = Store::with_db(Some(Db::open_memory().unwrap()));
+        let db = |st: &Store, sql: &str| st.db.as_ref().unwrap().execute_batch(sql);
+        let stored = |st: &Store, id: &str| st.db.as_ref().unwrap().message_ts(id).is_some();
+        // the insert is refused
+        db(&st, "CREATE TRIGGER full BEFORE INSERT ON messages BEGIN SELECT RAISE(FAIL, 'full'); END; BEGIN");
+        st.apply(&json!({"type": "message", "thread": "1", "id": "a", "text": "x", "ts": 1_000}));
+        assert!(!st.commit());
+        assert!(!stored(&st, "a"));
+        db(&st, "DROP TRIGGER full; BEGIN");
+        assert!(st.commit());
+        assert!(stored(&st, "a"));
+        // the whole batch is lost with its transaction
+        db(&st, "BEGIN");
+        st.apply(&json!({"type": "message", "thread": "1", "id": "b", "text": "x", "ts": 2_000}));
+        db(&st, "ROLLBACK");
+        assert!(!st.commit());
+        db(&st, "BEGIN");
+        assert!(st.commit());
+        assert!(stored(&st, "b"));
+        assert!(st.unsaved.is_empty());
     }
 
     #[test]

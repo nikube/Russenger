@@ -135,8 +135,9 @@ impl Db {
         )
     }
 
-    pub fn save_message(&self, thread: &str, m: &Message) {
-        let _ = self.conn.execute(
+    /// False when the row was not written (disk full, database locked…).
+    pub fn save_message(&self, thread: &str, m: &Message) -> bool {
+        self.conn.execute(
             "INSERT INTO messages(id,thread,sender,text,ts,system,reply_text,media_kind,media_ref,reply_id,reply_ts)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NULLIF(?11,0))
              ON CONFLICT(id) DO UPDATE SET
@@ -149,7 +150,7 @@ impl Db {
                media_kind=COALESCE(excluded.media_kind, media_kind),
                media_ref=COALESCE(excluded.media_ref, media_ref)",
             params![m.id, thread, m.sender, m.text, m.ts, m.system, m.reply_text, m.media_kind, m.media_ref, m.reply_id, m.reply_ts],
-        );
+        ).is_ok()
     }
     pub fn latest_incoming(&self, thread: &str, self_id: &str) -> Option<(String, String)> {
         if self_id.is_empty() {
@@ -338,8 +339,15 @@ impl Db {
     pub fn begin(&self) {
         let _ = self.conn.execute_batch("BEGIN");
     }
-    pub fn commit(&self) {
-        let _ = self.conn.execute_batch("COMMIT");
+    pub fn commit(&self) -> bool {
+        self.conn.execute_batch("COMMIT").is_ok()
+    }
+    pub fn in_transaction(&self) -> bool {
+        !self.conn.is_autocommit()
+    }
+    #[cfg(test)]
+    pub fn execute_batch(&self, sql: &str) {
+        self.conn.execute_batch(sql).unwrap();
     }
 
     pub fn load_threads(&self) -> Vec<Thread> {

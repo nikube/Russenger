@@ -1679,8 +1679,11 @@ impl App {
                     }
                 }
             }
-            if let Some(db) = &self.store.db {
-                db.commit();
+            if !self.store.commit() {
+                self.store.last_error = Some(tr!(
+                    "Không lưu được tin nhắn vào ổ đĩa, sẽ thử lại. Hãy kiểm tra dung lượng trống.",
+                    "Could not save messages to disk, trying again. Check the free disk space."
+                ).into());
             }
             if self.unread_list_members.iter().any(|id| !self.store.threads.contains_key(id)) {
                 self.unread_list_members = self.unread_list_members.drain()
