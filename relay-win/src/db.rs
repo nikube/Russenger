@@ -242,12 +242,15 @@ impl Db {
             let _ = self.conn.execute("INSERT OR REPLACE INTO reactions(msg,actor,emoji) VALUES(?1,?2,?3)", params![msg, actor, emoji]);
         }
     }
-    /// (message id, actor, emoji) of every stored reaction in a thread.
-    pub fn load_reactions(&self, thread: &str) -> Vec<(String, String, String)> {
+    /// (message id, actor, emoji) of the stored reactions to these messages.
+    pub fn load_reactions(&self, ids: &[&str]) -> Vec<(String, String, String)> {
         let mut out = Vec::new();
-        if let Ok(mut st) = self.conn.prepare("SELECT r.msg,r.actor,r.emoji FROM reactions r JOIN messages m ON m.id=r.msg WHERE m.thread=?1") {
-            if let Ok(rows) = st.query_map(params![thread], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))) {
-                out.extend(rows.flatten());
+        for chunk in ids.chunks(500) {
+            let sql = format!("SELECT msg,actor,emoji FROM reactions WHERE msg IN ({})", vec!["?"; chunk.len()].join(","));
+            if let Ok(mut st) = self.conn.prepare(&sql) {
+                if let Ok(rows) = st.query_map(rusqlite::params_from_iter(chunk), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))) {
+                    out.extend(rows.flatten());
+                }
             }
         }
         out

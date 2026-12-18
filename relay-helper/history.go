@@ -67,7 +67,12 @@ func saveHistoryDevice(d *securehistory.Device) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(historyFile(), raw, 0o600)
+	// Write aside, then rename: a crash or a second writer never leaves half a key file.
+	tmp := historyFile() + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, historyFile())
 }
 
 func emitHistoryStatus(state, errMsg string, attempts *int) {
@@ -252,14 +257,16 @@ func fetchEncryptedHistoryPage(thread string, before int64, countLimit int, emit
 		return 0, false, 0
 	}
 	if page.Epochs != nil && len(page.Epochs.Edges) > 0 {
-		if updated, err := device.WithEpochs(page.Epochs); err == nil {
-			if saveHistoryDevice(updated) == nil {
-				histMu.Lock()
+		// Merge into the device as it is now, under the lock: two chats loading at once each start
+		// from the same copy, and the second save would drop the keys the first one added.
+		histMu.Lock()
+		if histDevice != nil {
+			if updated, err := histDevice.WithEpochs(page.Epochs); err == nil && saveHistoryDevice(updated) == nil {
 				histDevice = updated
-				histMu.Unlock()
 				device = updated
 			}
 		}
+		histMu.Unlock()
 	}
 	self, _ := strconv.ParseInt(selfFBID, 10, 64)
 	isGroup := isE2EEGroup(chatUser)
@@ -348,7 +355,7 @@ func fetchEncryptedHistoryPage(thread string, before int64, countLimit int, emit
 
 		emitExtractedE2EE(thread, ev.Info.ID, ev.Info.Sender.User, ev.Info.Timestamp.UnixMilli(), false, ext, histMediaSem)
 		for actor, r := range reactions {
-			if r.text != "" && actor != "" {
+			if actor != "" { // an empty emoji is a removal: it clears a reaction kept from before
 				emit(map[string]any{
 					"type": "reaction", "thread": thread,
 					"id": ev.Info.ID, "emoji": r.text, "actor": actor,

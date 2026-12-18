@@ -238,9 +238,16 @@ impl Store {
         st.db = db;
         // Heal any split threads where an encrypted thread "e:<id>" also left rows under plain "<id>".
         let e2ee_ids: Vec<String> = st.threads.keys().filter(|k| k.starts_with("e:")).cloned().collect();
+        // one transaction: in autocommit this is six writes per encrypted chat before the first frame
+        if let Some(db) = &st.db {
+            db.begin();
+        }
         for eid in e2ee_ids {
             let raw = eid.trim_start_matches("e:").to_string();
             st.merge_thread(&raw, &eid);
+        }
+        if let Some(db) = &st.db {
+            db.commit();
         }
         st
     }
@@ -276,6 +283,16 @@ impl Store {
     /// Merge a duplicate plain/hybrid thread into its canonical encrypted thread, preserving messages and metadata.
     pub fn merge_thread(&mut self, from: &str, to: &str) {
         if from.is_empty() || to.is_empty() || from == to {
+            return;
+        }
+        // Every encrypted message comes with a thread row that asks for this merge again.
+        if self.merged_threads.get(from).is_some_and(|known| known == to)
+            && !self.threads.contains_key(from)
+            && !self.messages.contains_key(from)
+            && !self.participants.contains_key(from)
+            && !self.typing.contains_key(from)
+            && !self.pre_sync_max_ts.contains_key(from)
+        {
             return;
         }
         self.merged_threads.insert(from.to_string(), to.to_string());
@@ -332,6 +349,9 @@ impl Store {
                 t.unread = true;
             }
         }
+        // Lines that exist only in memory (still sending, or everything without a database) must
+        // survive when the destination chat is not open yet.
+        let mut orphans = Vec::new();
         if let Some(old_msgs) = self.messages.remove(from) {
             if let Some(list) = self.messages.get_mut(to) {
                 for m in old_msgs {
@@ -340,6 +360,10 @@ impl Store {
                     }
                 }
                 list.sort_by(|a, b| a.ts.total_cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
+            } else if self.db.is_none() {
+                self.messages.insert(to.to_string(), old_msgs);
+            } else {
+                orphans = old_msgs.into_iter().filter(|m| m.pending).collect();
             }
         }
         if let Some(old_parts) = self.participants.remove(from) {
@@ -358,6 +382,13 @@ impl Store {
             db.merge_threads(from, to);
             if let Some(t) = self.threads.get(to) {
                 db.save_thread(t);
+            }
+        }
+        if !orphans.is_empty() {
+            self.ensure_loaded(to);
+            if let Some(list) = self.messages.get_mut(to) {
+                list.extend(orphans);
+                list.sort_by(|a, b| a.ts.total_cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
             }
         }
     }
@@ -398,7 +429,7 @@ impl Store {
             if list.last().is_some_and(|message| message.ts >= cutoff) {
                 list.retain(|message| message.ts >= cutoff);
             }
-            let list = self.decorate(thread, list);
+            let list = self.decorate(list);
             self.messages.insert(thread.to_string(), list);
         }
         if self.loaded_participants.insert(thread.to_string()) {
@@ -474,10 +505,11 @@ impl Store {
     }
 
     /// Attach pictures, link cards and reactions kept outside the message rows.
-    fn decorate(&self, thread: &str, mut list: Vec<Message>) -> Vec<Message> {
+    fn decorate(&self, mut list: Vec<Message>) -> Vec<Message> {
         let mut reactions = HashMap::<String, Vec<(String, String)>>::new();
         if let Some(db) = &self.db {
-            for (message, actor, emoji) in db.load_reactions(thread) {
+            let ids: Vec<&str> = list.iter().map(|m| m.id.as_str()).collect();
+            for (message, actor, emoji) in db.load_reactions(&ids) {
                 reactions.entry(message).or_default().push((actor, emoji));
             }
         }
@@ -532,7 +564,7 @@ impl Store {
     }
 
     fn merge_cached_messages(&mut self, thread: &str, messages: Vec<Message>) -> usize {
-        let messages = self.decorate(thread, messages);
+        let messages = self.decorate(messages);
         let list = self.messages.entry(thread.to_string()).or_default();
         let old_count = list.len();
         let existing: std::collections::HashSet<_> = list.iter().map(|message| message.id.as_str()).collect();
@@ -1302,6 +1334,20 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn merging_into_a_chat_not_open_yet_keeps_a_message_still_sending() {
+        let mut store = Store::with_db(Some(Db::open_memory().unwrap()));
+        store.ensure_loaded("1");
+        store.apply(&json!({"type":"message","thread":"1","id":"stored","sender":"9","text":"old","ts":100}));
+        store.add_local_echo("1", "tag", "new", None);
+        store.merge_thread("1", "e:1");
+        let texts: Vec<_> = store.messages["e:1"].iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["old", "new"]);
+        // asked again with every encrypted message: nothing left to move
+        store.merge_thread("1", "e:1");
+        assert_eq!(store.messages["e:1"].len(), 2);
+    }
 
     #[test]
     fn trimming_history_keeps_the_active_chat_and_pending_sends() {

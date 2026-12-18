@@ -91,18 +91,19 @@ func setupE2EE(ctx context.Context, fbid int64) error {
 		log.Info().Msg("reusing saved E2EE device")
 	}
 
-	e2eeClient, err = client.PrepareE2EEClient()
+	// Configured as a local first: commands read e2eeClient as soon as it is set.
+	cli, err := client.PrepareE2EEClient()
 	if err != nil {
 		return err
 	}
 	// Reliability settings so encrypted messages aren't missed or lost:
-	e2eeClient.SetMediaHTTPClient(newProgressHTTPClient())
-	e2eeClient.EnableAutoReconnect = true                // heal transient socket drops
-	e2eeClient.SynchronousAck = true                     // don't ack a message to the server…
-	e2eeClient.EnableDecryptedEventBuffer = true         //   …until our handler has emitted it (no loss)
-	e2eeClient.AutomaticMessageRerequestFromPhone = true // recover undecryptable messages from the phone
+	cli.SetMediaHTTPClient(newProgressHTTPClient())
+	cli.EnableAutoReconnect = true                // heal transient socket drops
+	cli.SynchronousAck = true                     // don't ack a message to the server…
+	cli.EnableDecryptedEventBuffer = true         //   …until our handler has emitted it (no loss)
+	cli.AutomaticMessageRerequestFromPhone = true // recover undecryptable messages from the phone
 
-	e2eeClient.AddEventHandlerWithSuccessStatus(func(evt any) bool {
+	cli.AddEventHandlerWithSuccessStatus(func(evt any) bool {
 		switch e := evt.(type) {
 		case *events.FBMessage: // Messenger E2EE messages (incl. offline + own-device)
 			handleFBMessage(e)
@@ -133,7 +134,7 @@ func setupE2EE(ctx context.Context, fbid int64) error {
 			e2eeReady.Store(true)
 			log.Info().Msg("E2EE socket connected")
 			emit(map[string]any{"type": "e2eeConnected"})
-			_ = e2eeClient.SendPresence(context.Background(), types.PresenceAvailable)
+			_ = cli.SendPresence(context.Background(), types.PresenceAvailable)
 		case *events.Disconnected:
 			e2eeReady.Store(false)
 			log.Warn().Msg("E2EE socket disconnected (auto-reconnecting)")
@@ -153,6 +154,7 @@ func setupE2EE(ctx context.Context, fbid int64) error {
 		}
 		return true // we emit synchronously, so the message is safe to ack
 	})
+	e2eeClient = cli
 	if err := e2eeClient.Connect(); err != nil {
 		return err
 	}
