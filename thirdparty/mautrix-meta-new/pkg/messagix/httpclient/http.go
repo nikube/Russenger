@@ -664,6 +664,7 @@ func (c *HTTPClient) makeRequestOnce(ctx context.Context, httpClient *http.Clien
 	}
 
 	newRequest.Header = headers
+	TrackUpload(newRequest)
 
 	response, err := httpClient.Do(newRequest)
 	defer func() {

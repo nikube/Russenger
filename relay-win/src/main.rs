@@ -9,6 +9,7 @@ mod paste;
 mod db;
 mod emoji;
 mod icons;
+mod inline;
 mod i18n;
 mod model;
 #[cfg_attr(target_os = "macos", path = "macos/notify.rs")]

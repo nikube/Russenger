@@ -174,8 +174,9 @@ func main() {
 			thread, _ := m["thread"].(string)
 			path, _ := m["path"].(string)
 			caption, _ := m["caption"].(string)
+			clientTag, _ := m["clientTag"].(string)
 			if thread != "" && path != "" {
-				sendQ <- func() { sendMediaMessage(thread, path, caption) }
+				sendQ <- func() { sendMediaMessage(thread, path, caption, clientTag) }
 			}
 		case "resolveThreadAvatar":
 			thread, _ := m["thread"].(string)
@@ -197,7 +198,8 @@ func main() {
 			thread, _ := m["thread"].(string)
 			if id := toInt64(m["stickerId"]); thread != "" && id != 0 {
 				picture, _ := m["picture"].(string)
-				sendQ <- func() { sendSticker(thread, id, picture) }
+				clientTag, _ := m["clientTag"].(string)
+				sendQ <- func() { sendSticker(thread, id, picture, clientTag) }
 			}
 		case "sendGif":
 			thread, _ := m["thread"].(string)
@@ -1463,10 +1465,10 @@ func processTable(tbl *table.LSTable, live bool) {
 }
 
 // sendMediaMessage reads a picked file and sends it as media.
-func sendMediaMessage(threadStr, path, caption string) {
+func sendMediaMessage(threadStr, path, caption, clientTag string) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		emit(map[string]any{"type": "error", "msg": "read file: " + err.Error()})
+		sendFailed(threadStr, clientTag, "read file: "+err.Error())
 		return
 	}
 	mime := http.DetectContentType(data)
@@ -1486,20 +1488,22 @@ func sendMediaMessage(threadStr, path, caption string) {
 		}
 	}
 	fileName := filepath.Base(path)
+	ctx, cancel := uploadContext(threadStr, clientTag)
+	defer cancel()
 	if strings.HasPrefix(threadStr, "e:") {
-		if err := sendE2EEMedia(strings.TrimPrefix(threadStr, "e:"), kind, data, mime, caption, fileName, w, h); err != nil {
+		if err := sendE2EEMedia(ctx, clientTag, strings.TrimPrefix(threadStr, "e:"), kind, data, mime, caption, fileName, w, h); err != nil {
 			log.Warn().Err(err).Str("kind", kind).Msg("E2EE media send failed")
-			emit(map[string]any{"type": "error", "msg": "send media: " + err.Error()})
+			sendFailed(threadStr, clientTag, "send media: "+err.Error())
 		}
 		return
 	}
-	if err := sendMediaRegular(threadStr, data, mime, caption, fileName); err != nil {
+	if err := sendMediaRegular(ctx, clientTag, threadStr, data, mime, caption, fileName); err != nil {
 		log.Warn().Err(err).Str("kind", kind).Msg("media send failed")
-		emit(map[string]any{"type": "error", "msg": "send media: " + err.Error()})
+		sendFailed(threadStr, clientTag, "send media: "+err.Error())
 	}
 }
 
-func sendMediaRegular(threadStr string, data []byte, mime, caption, fileName string) error {
+func sendMediaRegular(ctx context.Context, clientTag, threadStr string, data []byte, mime, caption, fileName string) error {
 	tid, err := strconv.ParseInt(threadStr, 10, 64)
 	if err != nil {
 		return err
@@ -1510,7 +1514,7 @@ func sendMediaRegular(threadStr string, data []byte, mime, caption, fileName str
 	if fileName == "" {
 		fileName = "upload"
 	}
-	resp, err := client.GetHTTP().SendMercuryUploadRequest(context.Background(), tid, &httpclient.MercuryUploadMedia{
+	resp, err := client.GetHTTP().SendMercuryUploadRequest(ctx, tid, &httpclient.MercuryUploadMedia{
 		Filename:  fileName,
 		MimeType:  mime,
 		MediaData: data,
@@ -1532,8 +1536,7 @@ func sendMediaRegular(threadStr string, data []byte, mime, caption, fileName str
 		AttachmentFBIds:  []int64{fbid},
 		Text:             caption,
 	}
-	_, err = runTasks(context.Background(), task)
-	return err
+	return runSend(ctx, threadStr, clientTag, task)
 }
 
 func sendGif(threadStr, gifURL string) {
@@ -2414,10 +2417,10 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func sendSticker(threadStr string, stickerID int64, picture string) {
+func sendSticker(threadStr string, stickerID int64, picture, clientTag string) {
 	tid, err := strconv.ParseInt(threadStr, 10, 64)
 	if err != nil || client == nil {
-		emit(map[string]any{"type": "error", "msg": "stickers can only be sent in regular chats"})
+		sendFailed(threadStr, clientTag, "stickers can only be sent in regular chats")
 		return
 	}
 	otid := methods.GenerateEpochID()
@@ -2435,10 +2438,10 @@ func sendSticker(threadStr string, stickerID int64, picture string) {
 		SyncGroup:        syncGroupFor(tid),
 		StickerId:        stickerID,
 	}
-	if _, err := runTasks(context.Background(), task); err != nil {
+	if err := runSend(context.Background(), threadStr, clientTag, task); err != nil {
 		sentStickers.Delete(key)
 		log.Error().Err(err).Msg("send sticker failed")
-		emit(map[string]any{"type": "error", "msg": "sticker: " + err.Error()})
+		sendFailed(threadStr, clientTag, "sticker: "+err.Error())
 	}
 }
 

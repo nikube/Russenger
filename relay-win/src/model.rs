@@ -113,6 +113,15 @@ pub struct Message {
     pub reactions: Vec<(String, String)>,
     pub pending: bool,
     pub link: Option<LinkPreview>,
+    /// Set on the local copy of an attachment or sticker until the server has it.
+    pub upload: Option<Upload>,
+}
+
+#[derive(Clone, Default)]
+pub struct Upload {
+    /// Part of the file handed to the network, 0..=1; None while waiting its turn.
+    pub progress: Option<f32>,
+    pub error: Option<String>,
 }
 
 pub const PAGE: usize = 200;
@@ -576,8 +585,18 @@ impl Store {
             "exited" => self.exited = true,
             "error" => self.last_error = Some(s(ev, "msg")),
             "sendFailed" => {
-                self.last_error = Some(s(ev, "msg"));
-                self.remove_local_echo(&s(ev, "thread"), &s(ev, "clientTag"));
+                let (thread, tag, msg) = (s(ev, "thread"), s(ev, "clientTag"), s(ev, "msg"));
+                // a failed attachment stays in the chat with its error
+                if !self.fail_upload(&thread, &tag, &msg) {
+                    self.remove_local_echo(&thread, &tag);
+                }
+                self.last_error = Some(msg);
+            }
+            "sendProgress" => {
+                let progress = f(ev, "progress").clamp(0.0, 1.0) as f32;
+                if let Some(upload) = self.upload_mut(&s(ev, "thread"), &s(ev, "clientTag")) {
+                    upload.progress = Some(progress);
+                }
             }
             "contact" => {
                 let (id, name, avatar) = (s(ev, "id"), s(ev, "name"), s(ev, "avatar"));
@@ -985,8 +1004,14 @@ impl Store {
                     } else if let Some(m) = list.iter_mut().find(|m| m.id == tag) {
                         m.id = id.clone();
                         m.pending = false;
+                        let uploaded = m.upload.take().is_some();
                         if let Some(db) = &self.db {
                             db.save_message(&th, m);
+                        }
+                        // the server's picture may have arrived first; it outlives our local file
+                        if let Some((kind, reference)) = self.media.get(&id).filter(|_| uploaded) {
+                            m.media_kind = Some(kind.clone());
+                            m.media_ref = Some(reference.clone());
                         }
                         preview = Some((m.sender.clone(), m.text.clone(), m.ts));
                     }
@@ -1103,6 +1128,37 @@ impl Store {
         });
     }
 
+    /// Shows an attachment or sticker in the chat while it is being sent.
+    pub fn add_upload_echo(&mut self, thread: &str, tag: &str, text: &str, kind: &str, reference: &str) {
+        self.add_local_echo(thread, tag, text, None);
+        if let Some(m) = self.messages.get_mut(thread).and_then(|list| list.last_mut()) {
+            m.media_kind = Some(kind.to_owned());
+            m.media_ref = Some(reference.to_owned());
+            m.upload = Some(Upload::default());
+        }
+    }
+
+    fn upload_mut(&mut self, thread: &str, tag: &str) -> Option<&mut Upload> {
+        let thread = self.canonical_thread(thread);
+        self.messages.get_mut(&thread)?.iter_mut().find(|m| m.pending && m.id == tag)?.upload.as_mut()
+    }
+
+    /// Marks the upload as failed; false when `tag` is not an upload.
+    pub fn fail_upload(&mut self, thread: &str, tag: &str, error: &str) -> bool {
+        let Some(upload) = self.upload_mut(thread, tag) else { return false };
+        upload.error = Some(error.to_owned());
+        true
+    }
+
+    /// The helper is gone, so nothing still in flight will be confirmed.
+    pub fn fail_all_uploads(&mut self, error: &str) {
+        for m in self.messages.values_mut().flatten() {
+            if let Some(upload) = m.upload.as_mut().filter(|u| u.error.is_none()) {
+                upload.error = Some(error.to_owned());
+            }
+        }
+    }
+
     pub fn remove_local_echo(&mut self, thread: &str, tag: &str) {
         let thread = self.canonical_thread(thread);
         if let Some(list) = self.messages.get_mut(&thread) {
@@ -1175,6 +1231,24 @@ mod tests {
         assert!(store.messages["sending"].iter().any(|m| m.pending));
         store.ensure_loaded("closed");
         assert_eq!(store.messages["closed"][0].text, "old");
+    }
+
+    #[test]
+    fn attachments_show_at_once_with_progress_and_keep_their_error() {
+        let mut store = Store::with_db(Some(Db::open_memory().unwrap()));
+        store.self_id = "9".into();
+        store.add_upload_echo("1", "a", "📷 Photo", "image", "a.png");
+        store.add_upload_echo("1", "b", "📷 Photo", "image", "b.png");
+        store.apply(&json!({"type":"sendProgress","thread":"1","clientTag":"a","progress":0.5}));
+        assert_eq!(store.messages["1"][0].upload.as_ref().unwrap().progress, Some(0.5));
+
+        store.apply(&json!({"type":"sendFailed","thread":"1","clientTag":"b","msg":"nope"}));
+        assert_eq!(store.messages["1"][1].upload.as_ref().unwrap().error.as_deref(), Some("nope"));
+
+        store.apply(&json!({"type":"sent","thread":"1","clientTag":"a","id":"real"}));
+        let sent = &store.messages["1"][0];
+        assert!(sent.id == "real" && !sent.pending && sent.upload.is_none());
+        assert_eq!(sent.media_ref.as_deref(), Some("a.png"));
     }
 
     #[test]

@@ -95,6 +95,7 @@ func setupE2EE(ctx context.Context, fbid int64) error {
 		return err
 	}
 	// Reliability settings so encrypted messages aren't missed or lost:
+	e2eeClient.SetMediaHTTPClient(newProgressHTTPClient())
 	e2eeClient.EnableAutoReconnect = true                // heal transient socket drops
 	e2eeClient.SynchronousAck = true                     // don't ack a message to the server…
 	e2eeClient.EnableDecryptedEventBuffer = true         //   …until our handler has emitted it (no loss)
@@ -524,7 +525,7 @@ func sendE2EE(fbid, text, replyID, replySender, clientTag string, mentions []men
 	}
 }
 
-func sendE2EEMedia(fbid, kind string, data []byte, mime, caption, fileName string, w, h int) error {
+func sendE2EEMedia(ctx context.Context, clientTag, fbid, kind string, data []byte, mime, caption, fileName string, w, h int) error {
 	if e2eeClient == nil {
 		return fmt.Errorf("E2EE not connected yet")
 	}
@@ -539,7 +540,7 @@ func sendE2EEMedia(fbid, kind string, data []byte, mime, caption, fileName strin
 	default:
 		mediaType = whatsmeow.MediaDocument
 	}
-	uploaded, err := e2eeClient.Upload(context.Background(), data, mediaType)
+	uploaded, err := e2eeClient.Upload(ctx, data, mediaType)
 	if err != nil {
 		return fmt.Errorf("upload: %w", err)
 	}
@@ -642,7 +643,7 @@ func sendE2EEMedia(fbid, kind string, data []byte, mime, caption, fileName strin
 		},
 	}
 	jid := e2eeChatJID(fbid)
-	resp, err := e2eeClient.SendFBMessage(context.Background(), jid, app, nil, nextE2EEExtra())
+	resp, err := e2eeClient.SendFBMessage(ctx, jid, app, nil, nextE2EEExtra())
 	if err != nil {
 		return err
 	}
@@ -675,6 +676,10 @@ func sendE2EEMedia(fbid, kind string, data []byte, mime, caption, fileName strin
 		"type": "thread", "id": thread, "partial": true,
 		"snippet": displayText, "lastActivity": float64(tsMs), "unread": false, "e2ee": true,
 	})
+	// after the message and its media, so the pending bubble is replaced without a gap
+	if clientTag != "" {
+		emit(map[string]any{"type": "sent", "thread": thread, "clientTag": clientTag, "id": msgID})
+	}
 	return nil
 }
 

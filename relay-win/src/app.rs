@@ -59,6 +59,9 @@ enum Action {
     Play(String),
     Call { thread: String, video: bool },
     SendSticker { thread: String, id: String },
+    DiscardUpload { thread: String, id: String },
+    PlayInline { thread: String, id: String, target: crate::inline::Target },
+    StopInline,
     MoreThreads,
 }
 
@@ -94,6 +97,7 @@ enum Hit {
     Url(String),
     Image(String),
     Play(String),
+    Inline(crate::inline::Target),
     File(String),
 }
 
@@ -104,6 +108,14 @@ struct Viewer {
     index: usize,
     zoom: f32,
     offset: Vec2,
+}
+
+/// The one video playing in the chat.
+struct Playing {
+    thread: String,
+    id: String,
+    target: crate::inline::Target,
+    player: Option<crate::inline::Player>,
 }
 
 struct OutgoingFiles {
@@ -292,6 +304,9 @@ pub struct App {
     retry: u32,
     last_title: String,
     settings_open: bool,
+    playing: Option<Playing>,
+    /// Where the last pass drew the playing message's video, clipped to the chat.
+    playing_rect: std::cell::Cell<Option<egui::Rect>>,
     text_scale: u16,
     cache_mb: u64,
     cache_used: u64,
@@ -998,6 +1013,13 @@ struct RowMeta {
 }
 
 /// Group consecutive messages: same sender, same day, < 5 min apart, not system.
+/// The round play button over a video's picture.
+fn paint_play(ui: &egui::Ui, center: egui::Pos2) {
+    ui.painter().circle_filled(center, 22.0, Color32::from_black_alpha(160));
+    let tip = |x: f32, y: f32| center + Vec2::new(x, y);
+    ui.painter().add(egui::Shape::convex_polygon(vec![tip(-6.0, -10.0), tip(11.0, 0.0), tip(-6.0, 10.0)], Color32::WHITE, egui::Stroke::NONE));
+}
+
 fn row_metas(msgs: &[Message]) -> Vec<RowMeta> {
     let same = |a: &Message, b: &Message| {
         !a.system
@@ -1098,6 +1120,8 @@ impl App {
             retry: 0,
             last_title: String::new(),
             settings_open: false,
+            playing: None,
+            playing_rect: Default::default(),
             text_scale,
             cache_mb,
             cache_used: 0,
@@ -1460,6 +1484,7 @@ impl App {
         let d = vault::data_dir();
         // the Windows call window's browser profile holds the old account's Facebook session
         let _ = std::fs::remove_dir_all(d.join("webview-call"));
+        let _ = std::fs::remove_dir_all(d.join("webview-inline"));
         cache::clear_account(|| {
             for dir in helper_account_dirs() {
                 clear_helper_account_data(&dir)?;
@@ -1516,7 +1541,8 @@ impl App {
         self.store.typing.clear();
         // the sign-in window's browser profile keeps Facebook's own cookies; drop them so the next
         // sign-in really asks which account
-        for dir in ["webview", "webview-call"] {
+        self.playing = None;
+        for dir in ["webview", "webview-call", "webview-inline"] {
             let _ = std::fs::remove_dir_all(vault::data_dir().join(dir));
         }
         vault::clear_cookies();
@@ -1630,6 +1656,7 @@ impl App {
                         Some("readResult") => self.finish_read_receipt(ev),
                         Some("e2eeConnected") => self.reset_read_backoff(true),
                         Some("exited") => {
+                            self.store.fail_all_uploads(tr!("Mất kết nối trước khi xác nhận gửi", "The connection closed before delivery was confirmed"));
                             self.recover_interrupted_sends();
                             self.retry_interrupted_reads();
                         }
@@ -2113,6 +2140,37 @@ impl App {
         self.scroll_bottom = true;
     }
 
+    /// Sends an attachment or sticker: it appears in the chat at once, then reports progress or
+    /// its error through the events carrying the same `clientTag`.
+    fn send_upload(&mut self, thread: &str, mut cmd: serde_json::Value, text: &str, kind: &str, reference: &str) {
+        if self.reauth_required {
+            return;
+        }
+        self.tag += 1;
+        let tag = format!("u{}-{}", now_ms(), self.tag);
+        cmd["clientTag"] = json!(tag);
+        self.store.add_upload_echo(thread, &tag, text, kind, reference);
+        if !self.store.ready || self.store.exited || self.dispatch_cmd(cmd).is_err() {
+            self.store.fail_upload(thread, &tag, tr!("Chưa kết nối", "Disconnected"));
+        }
+        self.scroll_bottom = true;
+        self.ctx.request_repaint();
+    }
+
+    fn send_file(&mut self, thread: &str, path: &std::path::Path) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let (kind, text) = match extension.as_str() {
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => ("image", "📷 Photo".to_owned()),
+            "mp4" | "mov" | "webm" | "mkv" | "avi" => ("video", "🎬 Video".to_owned()),
+            "mp3" | "m4a" | "ogg" | "wav" | "aac" => ("audio", "🎤 Voice message".to_owned()),
+            _ => ("file", format!("📎 {name}")),
+        };
+        let reference = path.to_string_lossy().into_owned();
+        let cmd = json!({"cmd": "sendMedia", "thread": thread, "path": reference, "caption": ""});
+        self.send_upload(thread, cmd, &text, kind, &reference);
+    }
+
     fn show_send_unavailable(&mut self) {
         self.store.last_error = Some(tr!(
             "Chưa kết nối. Bản nháp vẫn ở ô soạn tin.",
@@ -2219,6 +2277,9 @@ impl App {
                     self.history_anchor = None;
                     self.scroll_to_message = None;
                     self.pending_quote = None;
+                    // a chat always opens on its newest message, wherever it was left
+                    self.scroll_bottom = true;
+                    self.stuck_bottom.insert(id.clone(), true);
                 }
                 self.selected = Some(id.clone());
                 self.restore_failed_draft();
@@ -2338,10 +2399,21 @@ impl App {
                 }
             }
             Action::SendSticker { thread, id } => {
-                let picture = self.store.stickers.iter().find(|(key, _)| key == &id).map(|(_, url)| url.as_str());
-                self.send_cmd(json!({"cmd": "sendSticker", "thread": thread, "stickerId": id, "picture": picture}));
-                self.scroll_bottom = true;
+                let picture = self.store.stickers.iter().find(|(key, _)| key == &id).map(|(_, url)| url.clone());
+                let cmd = json!({"cmd": "sendSticker", "thread": thread, "stickerId": id, "picture": picture});
+                self.send_upload(&thread, cmd, "💟 Sticker", "sticker", picture.as_deref().unwrap_or_default());
             }
+            Action::DiscardUpload { thread, id } => self.store.remove_local_echo(&thread, &id),
+            Action::PlayInline { thread, id, target } => {
+                // attached videos play from the cached copy when there is one
+                let target = match target {
+                    crate::inline::Target::Media(source) => crate::inline::Target::Media(cache::video_target(&source)),
+                    page => page,
+                };
+                self.playing_rect.set(None);
+                self.playing = Some(Playing { thread, id, target, player: None });
+            }
+            Action::StopInline => self.playing = None,
             Action::MoreThreads => self.ask_more_threads(),
             Action::OpenUrl(t) => notify::open_url(&t),
             Action::SaveFile(src) => {
@@ -2549,13 +2621,14 @@ impl App {
         let Some(outgoing) = self.outgoing.take() else { return };
         for (path, temp) in outgoing.files {
             if send {
-                self.send_cmd(json!({"cmd": "sendMedia", "thread": outgoing.thread, "path": path.to_string_lossy(), "caption": ""}));
+                self.send_file(&outgoing.thread, &path);
             }
             if temp {
-                // The helper reads the file while sending.
+                // The helper reads the file when its turn comes, and the chat shows it until
+                // the server's copy arrives.
                 std::thread::spawn(move || {
                     if send {
-                        std::thread::sleep(Duration::from_secs(180));
+                        std::thread::sleep(Duration::from_secs(30 * 60));
                     }
                     let _ = std::fs::remove_file(path);
                 });
@@ -3138,12 +3211,19 @@ impl App {
                     if !self.store.ready && self.backend.is_some() && self.store.exited && ui.small_button(tr!("Thử lại", "Retry")).clicked() {
                         actions.push(Action::Retry);
                     }
-                    let status = self.status_text();
-                    let status_label = egui::Label::new(RichText::new(&status).font(theme::body(ui, 11.5)).color(p.secondary)).truncate();
-                    ui.add(status_label).on_hover_text(status);
-                    if self.store.ready && self.search.trim().is_empty() && ui.small_button(tr!("⟳ Chat cũ hơn", "⟳ Older chats")).on_hover_text(tr!("Tải thêm các cuộc trò chuyện cũ hơn", "Load earlier conversations")).clicked() {
-                        actions.push(Action::MoreThreads);
-                    }
+                    // the button is placed first: the status takes only what is left, so a long
+                    // error message cannot widen the list and push the chat away
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(8.0);
+                        if self.store.ready && self.search.trim().is_empty() && ui.small_button(tr!("⟳ Chat cũ hơn", "⟳ Older chats")).on_hover_text(tr!("Tải thêm các cuộc trò chuyện cũ hơn", "Load earlier conversations")).clicked() {
+                            actions.push(Action::MoreThreads);
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let status = self.status_text();
+                            let status_label = egui::Label::new(RichText::new(&status).font(theme::body(ui, 11.5)).color(p.secondary)).truncate();
+                            ui.add(status_label).on_hover_text(status);
+                        });
+                    });
                 });
             });
 
@@ -3925,6 +4005,7 @@ impl App {
             } else {
                 None
             };
+            let mut content_top = 0.0_f32;
             let out = egui::ScrollArea::vertical()
                 .id_salt(&th_id)
                 .horizontal_scroll_offset(0.0)
@@ -3932,6 +4013,7 @@ impl App {
                 .animated(false)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                content_top = ui.min_rect().top();
                 let lane = ui.max_rect().x_range();
                 ui.add_space(8.0);
                 ui.vertical_centered(|ui| {
@@ -3975,6 +4057,10 @@ impl App {
                             l.image.hash(&mut h);
                         }
                         (meta.first, meta.last, meta.new_day, is_seen, m.pending, is_group).hash(&mut h);
+                        self.is_playing(&th_id, &m.id).hash(&mut h);
+                        if let Some(u) = &m.upload {
+                            (u.progress.map(f32::to_bits), &u.error).hash(&mut h);
+                        }
                         h.finish()
                     };
                     let top = ui.cursor().top();
@@ -3982,7 +4068,7 @@ impl App {
                     let prev_entry = heights.get(&m.id).copied();
                     if let Some((old_sig, h, ready)) = prev_entry {
                         // far above or below the visible part: keep the exact measured space, skip drawing
-                        if jump_align.is_none() && old_sig == sig && ready && (top + h < clip.top() - 400.0 || top > clip.bottom() + 400.0) {
+                        if jump_align.is_none() && old_sig == sig && ready && !self.is_playing(&th_id, &m.id) && (top + h < clip.top() - 400.0 || top > clip.bottom() + 400.0) {
                             ui.add_space(h.max(0.0));
                             continue;
                         }
@@ -4032,6 +4118,13 @@ impl App {
                     ui.scroll_to_cursor(Some(Align::BOTTOM));
                 }
             });
+
+            // The end of the list is only known once it has been laid out. When this pass drew it
+            // at another offset (chat just opened, a picture changed height), lay the frame out
+            // again instead of showing it and jumping on the next one.
+            if want_bottom && (out.inner_rect.top() - content_top - out.state.offset.y).abs() > 1.0 {
+                ctx.request_discard("chat follows its newest message");
+            }
 
             if ctx.will_discard() {
                 if self.scroll_to_message.is_none() {
@@ -4291,6 +4384,53 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn is_playing(&self, thread: &str, id: &str) -> bool {
+        self.playing.as_ref().is_some_and(|p| p.thread == thread && p.id == id)
+    }
+
+    /// The space the video plays in; the web view is moved here after the frame is laid out.
+    fn player_area(&self, ui: &mut egui::Ui, max_w: f32, actions: &mut Vec<Action>) -> egui::Rect {
+        let width = max_w.min(ui.available_width()).clamp(1.0, 460.0);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, width * 9.0 / 16.0), Sense::hover());
+        ui.painter().rect_filled(rect, CornerRadius::same(8), Color32::BLACK);
+        // painted, not added: adding would move the layout cursor back under the video
+        egui::Spinner::new().paint_at(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(22.0)));
+        self.playing_rect.set(Some(rect.intersect(ui.clip_rect())));
+        if ui.button(tr!("✕ Đóng video", "✕ Close video")).clicked() {
+            actions.push(Action::StopInline);
+        }
+        rect
+    }
+
+    /// Creates, moves or hides the web view of the playing video.
+    fn sync_player(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if ctx.will_discard() {
+            return;
+        }
+        let parked = crate::tray::PARKED.load(std::sync::atomic::Ordering::Relaxed);
+        let selected = self.selected.clone();
+        if parked || self.screen != Screen::Main || self.playing.as_ref().is_some_and(|p| Some(&p.thread) != selected.as_ref()) {
+            self.playing = None;
+        }
+        // the web view is drawn over everything egui paints, so it steps aside for overlays
+        let covered = self.viewer.is_some() || self.settings_open || self.outgoing.is_some() || self.reauth_required
+            || ctx.memory(|m| m.any_popup_open());
+        let scale = ctx.pixels_per_point();
+        let bounds = self.playing_rect.get().filter(|r| !covered && r.height() > 60.0 && r.width() > 60.0).map(|r| {
+            ((r.left() * scale).round() as i32, (r.top() * scale).round() as i32, (r.width() * scale).round() as u32, (r.height() * scale).round() as u32)
+        });
+        let Some(playing) = &mut self.playing else { return };
+        if let Some(player) = &mut playing.player {
+            player.place(bounds);
+        } else if let Some(bounds) = bounds {
+            playing.player = crate::inline::Player::new(frame, &playing.target, bounds, self.cookies.as_deref());
+            if playing.player.is_none() {
+                self.playing = None;
+                self.store.last_error = Some(tr!("Không mở được trình phát video.", "Could not open the video player.").into());
+            }
+        }
+    }
+
     fn draw_message(&self, ui: &mut egui::Ui, p: &'static Palette, th: &str, m: &Message, meta: &RowMeta, max_w: f32, is_group: bool, actions: &mut Vec<Action>) -> bool {
         if m.system {
             chip(ui, &m.text, p.chip);
@@ -4332,7 +4472,14 @@ impl App {
                     let imageish = matches!(m.media_kind.as_deref(), Some("photo" | "image" | "sticker" | "gif")) && m.media_ref.is_some();
                     // the "📷 Photo" / "🔗 Link" style label is only a stand-in until the picture or card is available
                     let has_text = !m.text.is_empty() && !((m.media_ref.is_some() || m.link.is_some()) && is_placeholder(&m.text));
-                    let time = if m.pending { tr!("Đang gửi…", "Sending…").to_owned() } else { hhmm(m.ts) };
+                    let failed = m.upload.as_ref().is_some_and(|u| u.error.is_some());
+                    let time = if failed {
+                        tr!("Chưa gửi được", "Not sent").to_owned()
+                    } else if m.pending {
+                        tr!("Đang gửi…", "Sending…").to_owned()
+                    } else {
+                        hhmm(m.ts)
+                    };
                     let status = mine.then_some(if m.pending { Icon::Pending } else { Icon::Check });
                     let time_col = if mine && !bare { p.time_out } else { p.secondary };
 
@@ -4360,16 +4507,25 @@ impl App {
                         if let Some(l) = &m.link {
                             let fg = if mine { p.text_out } else { p.text };
                             let sub = if mine { p.time_out } else { p.secondary };
+                            let video = crate::inline::video_page(&l.url);
+                            let playing = video.is_some() && self.is_playing(th, &m.id);
+                            let mut play_rect = None;
                             let card = egui::Frame::new().fill(Color32::from_black_alpha(55)).corner_radius(CornerRadius::same(10)).show(ui, |ui| {
-                                let width = ui.available_width().min(280.0);
+                                let width = ui.available_width().min(if playing { 460.0 } else { 280.0 });
                                 ui.set_max_width(width);
-                                if !l.image.is_empty() {
+                                if playing {
+                                    self.player_area(ui, width, actions);
+                                } else if !l.image.is_empty() {
                                     let link_max = Vec2::new(width.max(1.0), 170.0);
                                     let link_img = egui::Image::new(media_uri(&l.image)).fit_to_original_size(1.0).max_size(link_max).corner_radius(CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 });
                                     if matches!(link_img.load_for_size(ui.ctx(), link_max), Ok(egui::load::TexturePoll::Pending { .. })) {
                                         pending_media = true;
                                     }
-                                    ui.add(link_img);
+                                    let shown = ui.add(link_img).rect;
+                                    if video.is_some() {
+                                        play_rect = Some(shown);
+                                        paint_play(ui, shown.center());
+                                    }
                                 }
                                 egui::Frame::new().inner_margin(Margin::symmetric(9, 6)).show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -4390,8 +4546,29 @@ impl App {
                                     }
                                 });
                             });
+                            // the picture plays; the rest of the card opens the link
+                            if let (Some(rect), Some(page)) = (play_rect, &video) {
+                                hits.push((rect, Hit::Inline(crate::inline::Target::Page(page.clone()))));
+                            } else if video.is_some() && !playing && l.image.is_empty() {
+                                let button = ui.button(tr!("▶ Phát video", "▶ Play video"));
+                                if button.clicked() {
+                                    let target = crate::inline::Target::Page(video.clone().unwrap_or_default());
+                                    actions.push(Action::PlayInline { thread: th.to_owned(), id: m.id.clone(), target });
+                                }
+                            }
                             if !l.url.is_empty() {
                                 hits.push((card.response.rect, Hit::Url(l.url.clone())));
+                            }
+                        }
+                        // a video link that came without a preview card
+                        if m.link.is_none() && m.media_ref.is_none() {
+                            if let Some(page) = crate::inline::video_in(&m.text) {
+                                if self.is_playing(th, &m.id) {
+                                    self.player_area(ui, max_w - 20.0, actions);
+                                } else if ui.button(tr!("▶ Phát video", "▶ Play video")).clicked() {
+                                    let target = crate::inline::Target::Page(page);
+                                    actions.push(Action::PlayInline { thread: th.to_owned(), id: m.id.clone(), target });
+                                }
                             }
                         }
                         if let (Some(_), Some(r)) = (&m.media_kind, &m.media_ref) {
@@ -4458,12 +4635,35 @@ impl App {
                                     "audio" => tr!("▶ Phát âm thanh", "▶ Play audio"),
                                     _ => tr!("Lưu tệp…", "Save file…"),
                                 };
-                                if !crate::cache::exists(r) {
+                                if kind == "video" && self.is_playing(th, &m.id) {
+                                    self.player_area(ui, max_w - 20.0, actions);
+                                } else if !crate::cache::exists(r) {
                                     ui.label(RichText::new(tr!("Tệp đã bị xóa khỏi bộ nhớ đệm", "This file is no longer cached")).font(theme::body(ui, 12.5)).color(time_col));
                                 } else {
                                     let b = ui.button(label);
-                                    hits.push((b.rect, if matches!(kind.as_str(), "video" | "audio") { Hit::Play(r.clone()) } else { Hit::File(r.clone()) }));
+                                    hits.push((b.rect, match kind.as_str() {
+                                        "video" => Hit::Inline(crate::inline::Target::Media(r.clone())),
+                                        "audio" => Hit::Play(r.clone()),
+                                        _ => Hit::File(r.clone()),
+                                    }));
                                 }
+                            }
+                        }
+                        if let Some(upload) = &m.upload {
+                            if let Some(error) = &upload.error {
+                                // readable on every bubble colour, stickers included
+                                egui::Frame::new().fill(p.input).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
+                                    ui.set_max_width(260.0);
+                                    ui.label(RichText::new(format!("⚠ {error}")).font(theme::body(ui, 12.5)).color(p.danger));
+                                    let button = ui.button(tr!("Xóa", "Remove"));
+                                    if button.clicked() {
+                                        actions.push(Action::DiscardUpload { thread: th.to_owned(), id: m.id.clone() });
+                                    }
+                                });
+                            } else if let Some(progress) = upload.progress.filter(|progress| *progress < 1.0) {
+                                ui.add(egui::ProgressBar::new(progress).desired_width(180.0).text(format!("{:.0}%", progress * 100.0)));
+                            } else {
+                                ui.add(egui::Spinner::new().size(14.0));
                             }
                         }
                         if has_text {
@@ -4560,6 +4760,7 @@ impl App {
                                     Hit::File(u) => Action::SaveFile(u.clone()),
                                     Hit::Image(id) => Action::ViewImage { thread: th.to_string(), id: id.clone() },
                                     Hit::Play(r) => Action::Play(r.clone()),
+                                    Hit::Inline(target) => Action::PlayInline { thread: th.to_string(), id: m.id.clone(), target: target.clone() },
                                 });
                             }
                         }
@@ -4575,6 +4776,13 @@ impl App {
                     }
                     resp.context_menu(|ui| {
                         if m.pending {
+                            if m.upload.as_ref().is_some_and(|u| u.error.is_some()) {
+                                if ui.button(tr!("Xóa", "Remove")).clicked() {
+                                    actions.push(Action::DiscardUpload { thread: th.to_owned(), id: m.id.clone() });
+                                    ui.close_menu();
+                                }
+                                return;
+                            }
                             ui.label(tr!("Đang gửi…", "Sending…"));
                             if ui.button(tr!("Sao chép", "Copy")).clicked() {
                                 ui.ctx().copy_text(m.text.clone());
@@ -4635,7 +4843,9 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // reported again by the chat view if the playing message is on screen
+        self.playing_rect.set(None);
         // a click on a toast: bring the window forward and open that chat
         if let Some(th) = notify::take_open_request() {
             #[cfg(windows)]
@@ -4762,14 +4972,24 @@ impl eframe::App for App {
             self.screen == Screen::Main && !self.reauth_required && self.outgoing.is_none()
                 && !self.settings_open && self.viewer.is_none()
         }) {
-            let files: Vec<_> = if self.backend.is_some() {
-                ctx.input(|input| input.raw.dropped_files.iter()
-                    .filter_map(|file| file.path.clone().map(|path| (path, false))).collect())
-            } else {
-                Vec::new()
-            };
+            let files: Vec<PathBuf> = ctx.input(|input| input.raw.dropped_files.iter()
+                .filter_map(|file| file.path.clone()).filter(|path| path.is_file()).collect());
+            if ctx.input(|input| !input.raw.hovered_files.is_empty()) {
+                egui::Area::new(egui::Id::new("drop_hint"))
+                    .order(egui::Order::Tooltip)
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(ui.style()).inner_margin(Margin::same(24)).show(ui, |ui| {
+                            ui.label(tr!("Thả để gửi", "Drop to send"));
+                        });
+                    });
+            }
             if !files.is_empty() {
-                self.outgoing = Some(OutgoingFiles { thread, files });
+                // dropped files go straight into the chat
+                for path in files {
+                    self.send_file(&thread, &path);
+                }
             } else {
                 #[cfg(windows)]
                 {
@@ -4882,6 +5102,7 @@ impl eframe::App for App {
                 if self.reauth_required {
                     self.draw_main(ctx);
                     self.draw_reauth(ctx);
+                    self.sync_player(ctx, frame);
                     return;
                 }
                 self.draw_main(ctx);
@@ -4897,6 +5118,7 @@ impl eframe::App for App {
                 self.draw_image_copy_status(ctx);
             }
         }
+        self.sync_player(ctx, frame);
     }
 }
 
@@ -4992,6 +5214,24 @@ mod mention_tests {
         assert!(frame_rect.right() > 480.0, "expected outgoing bubble aligned to right edge, got {:?}", frame_rect);
     }
 
+    #[test]
+    fn a_long_status_message_does_not_widen_the_chat_list() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut store = Store { ready: true, ..Default::default() };
+        store.last_error = Some("E2EE send: failed to get device list: failed to send usync query".repeat(3));
+        let mut app = test_app(ctx.clone(), store);
+        let mut chat_left = 0.0;
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1000.0, 700.0))), ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                app.draw_thread_list(ctx, theme::palette(true), &mut Vec::new());
+                chat_left = ctx.available_rect().left();
+            });
+        }
+        assert!((chat_left - app.sidebar_w).abs() < 2.0, "chat starts at {chat_left}, list is {}", app.sidebar_w);
+    }
+
     fn test_app(ctx: egui::Context, store: Store) -> App {
         let (pick_tx, pick_rx) = channel();
         App {
@@ -5047,6 +5287,8 @@ mod mention_tests {
             sticker_open: false,
             retry: 0,
             last_title: String::new(),
+            playing: None,
+            playing_rect: Default::default(),
             settings_open: false,
             text_scale: 100,
             cache_mb: 128,

@@ -36,6 +36,7 @@ rusqlite = { version = "0.32", features = ["bundled", "functions"] }
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 rfd = { version = "0.15", default-features = false }
 wry = "0.50"
+raw-window-handle = "0.6"
 tao = "0.32"
 ureq = "2"
 unicode-segmentation = "1"
@@ -52,7 +53,6 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 security-framework = "3"
 
 [target.'cfg(windows)'.dependencies]
-raw-window-handle = "0.6"
 webview2-com = "0.36"
 windows = "0.60"
 
