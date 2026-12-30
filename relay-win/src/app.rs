@@ -1675,7 +1675,6 @@ impl App {
                         Some("readResult") => self.finish_read_receipt(ev),
                         Some("e2eeConnected") => self.reset_read_backoff(true),
                         Some("exited") => {
-                            self.store.fail_all_uploads(tr!("Mất kết nối trước khi xác nhận gửi", "The connection closed before delivery was confirmed"));
                             self.recover_interrupted_sends();
                             self.retry_interrupted_reads();
                         }
@@ -2249,6 +2248,7 @@ impl App {
     }
 
     fn recover_interrupted_sends(&mut self) {
+        self.store.fail_all_uploads(tr!("Mất kết nối trước khi xác nhận gửi", "The connection closed before delivery was confirmed"));
         let pending = std::mem::take(&mut self.send_drafts.pending);
         if pending.is_empty() {
             return;
