@@ -98,6 +98,8 @@ enum Hit {
     Image(String),
     Play(String),
     Inline(crate::inline::Target),
+    StopInline,
+    DiscardUpload,
     File(String),
 }
 
@@ -4434,17 +4436,14 @@ impl App {
     }
 
     /// The space the video plays in; the web view is moved here after the frame is laid out.
-    fn player_area(&self, ui: &mut egui::Ui, max_w: f32, actions: &mut Vec<Action>) -> egui::Rect {
+    fn player_area(&self, ui: &mut egui::Ui, max_w: f32, hits: &mut Vec<(egui::Rect, Hit)>) {
         let width = max_w.min(ui.available_width()).clamp(1.0, 460.0);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, width * 9.0 / 16.0), Sense::hover());
         ui.painter().rect_filled(rect, CornerRadius::same(8), Color32::BLACK);
         // painted, not added: adding would move the layout cursor back under the video
         egui::Spinner::new().paint_at(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(22.0)));
         self.playing_rect.set(Some(rect.intersect(ui.clip_rect())));
-        if ui.button(tr!("✕ Đóng video", "✕ Close video")).clicked() {
-            actions.push(Action::StopInline);
-        }
-        rect
+        hits.push((ui.button(tr!("✕ Đóng video", "✕ Close video")).rect, Hit::StopInline));
     }
 
     /// Creates, moves or hides the web view of the playing video.
@@ -4559,7 +4558,7 @@ impl App {
                                 let width = ui.available_width().min(if playing { 460.0 } else { 280.0 });
                                 ui.set_max_width(width);
                                 if playing {
-                                    self.player_area(ui, width, actions);
+                                    self.player_area(ui, width, &mut hits);
                                 } else if !l.image.is_empty() {
                                     let link_max = Vec2::new(width.max(1.0), 170.0);
                                     let link_img = egui::Image::new(media_uri(&l.image)).fit_to_original_size(1.0).max_size(link_max).corner_radius(CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 });
@@ -4596,10 +4595,7 @@ impl App {
                                 hits.push((rect, Hit::Inline(crate::inline::Target::Page(page.clone()))));
                             } else if video.is_some() && !playing && l.image.is_empty() {
                                 let button = ui.button(tr!("▶ Phát video", "▶ Play video"));
-                                if button.clicked() {
-                                    let target = crate::inline::Target::Page(video.clone().unwrap_or_default());
-                                    actions.push(Action::PlayInline { thread: th.to_owned(), id: m.id.clone(), target });
-                                }
+                                hits.push((button.rect, Hit::Inline(crate::inline::Target::Page(video.clone().unwrap_or_default()))));
                             }
                             if !l.url.is_empty() {
                                 hits.push((card.response.rect, Hit::Url(l.url.clone())));
@@ -4609,10 +4605,10 @@ impl App {
                         if m.link.is_none() && m.media_ref.is_none() {
                             if let Some(page) = crate::inline::video_in(&m.text) {
                                 if self.is_playing(th, &m.id) {
-                                    self.player_area(ui, max_w - 20.0, actions);
-                                } else if ui.button(tr!("▶ Phát video", "▶ Play video")).clicked() {
-                                    let target = crate::inline::Target::Page(page);
-                                    actions.push(Action::PlayInline { thread: th.to_owned(), id: m.id.clone(), target });
+                                    self.player_area(ui, max_w - 20.0, &mut hits);
+                                } else {
+                                    let button = ui.button(tr!("▶ Phát video", "▶ Play video"));
+                                    hits.push((button.rect, Hit::Inline(crate::inline::Target::Page(page))));
                                 }
                             }
                         }
@@ -4674,6 +4670,8 @@ impl App {
                                         ui.label(RichText::new(tr!("Không tải được ảnh", "Could not load image")).font(theme::body(ui, 12.5)).color(time_col));
                                     }
                                 }
+                            } else if m.media_kind.as_deref() == Some("video") && self.is_playing(th, &m.id) {
+                                self.player_area(ui, max_w - 20.0, &mut hits);
                             } else if let Some(thumb) = (m.media_kind.as_deref() == Some("video")).then(|| self.store.media.get(&format!("{}~t", m.id))).flatten()
                                 .map(|(_, t)| t).filter(|t| crate::cache::exists(t) && crate::cache::exists(r))
                             {
@@ -4686,11 +4684,8 @@ impl App {
                                         let scale = (max_size.x / texture.size.x.max(1.0)).min(max_size.y / texture.size.y.max(1.0));
                                         let (img_rect, resp) = ui.allocate_exact_size(texture.size * scale, Sense::click());
                                         egui::Image::from_texture(texture).maintain_aspect_ratio(false).corner_radius(corner).paint_at(ui, img_rect);
-                                        let c = img_rect.center();
-                                        ui.painter().circle_filled(c, 22.0, Color32::from_black_alpha(150));
-                                        let tri = vec![c + Vec2::new(-7.0, -10.0), c + Vec2::new(11.0, 0.0), c + Vec2::new(-7.0, 10.0)];
-                                        ui.painter().add(egui::Shape::convex_polygon(tri, Color32::WHITE, egui::Stroke::NONE));
-                                        hits.push((resp.rect, Hit::Play(r.clone())));
+                                        paint_play(ui, img_rect.center());
+                                        hits.push((resp.rect, Hit::Inline(crate::inline::Target::Media(r.clone()))));
                                     }
                                     Ok(egui::load::TexturePoll::Pending { .. }) => {
                                         pending_media = true;
@@ -4700,7 +4695,7 @@ impl App {
                                     }
                                     Err(_) => {
                                         let b = ui.button(tr!("▶ Phát video", "▶ Play video"));
-                                        hits.push((b.rect, Hit::Play(r.clone())));
+                                        hits.push((b.rect, Hit::Inline(crate::inline::Target::Media(r.clone()))));
                                     }
                                 }
                             } else if let Some(kind) = &m.media_kind {
@@ -4709,9 +4704,7 @@ impl App {
                                     "audio" => tr!("▶ Phát âm thanh", "▶ Play audio"),
                                     _ => tr!("Lưu tệp…", "Save file…"),
                                 };
-                                if kind == "video" && self.is_playing(th, &m.id) {
-                                    self.player_area(ui, max_w - 20.0, actions);
-                                } else if !crate::cache::exists(r) {
+                                if !crate::cache::exists(r) {
                                     ui.label(RichText::new(tr!("Tệp đã bị xóa khỏi bộ nhớ đệm", "This file is no longer cached")).font(theme::body(ui, 12.5)).color(time_col));
                                 } else {
                                     let b = ui.button(label);
@@ -4729,10 +4722,7 @@ impl App {
                                 egui::Frame::new().fill(p.input).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
                                     ui.set_max_width(260.0);
                                     ui.label(RichText::new(format!("⚠ {error}")).font(theme::body(ui, 12.5)).color(p.danger));
-                                    let button = ui.button(tr!("Xóa", "Remove"));
-                                    if button.clicked() {
-                                        actions.push(Action::DiscardUpload { thread: th.to_owned(), id: m.id.clone() });
-                                    }
+                                    hits.push((ui.button(tr!("Xóa", "Remove")).rect, Hit::DiscardUpload));
                                 });
                             } else if let Some(progress) = upload.progress.filter(|progress| *progress < 1.0) {
                                 ui.add(egui::ProgressBar::new(progress).desired_width(180.0).text(format!("{:.0}%", progress * 100.0)));
@@ -4835,6 +4825,8 @@ impl App {
                                     Hit::Image(id) => Action::ViewImage { thread: th.to_string(), id: id.clone() },
                                     Hit::Play(r) => Action::Play(r.clone()),
                                     Hit::Inline(target) => Action::PlayInline { thread: th.to_string(), id: m.id.clone(), target: target.clone() },
+                                    Hit::StopInline => Action::StopInline,
+                                    Hit::DiscardUpload => Action::DiscardUpload { thread: th.to_string(), id: m.id.clone() },
                                 });
                             }
                         }
