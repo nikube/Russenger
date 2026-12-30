@@ -262,7 +262,7 @@ impl Store {
     }
 
     /// Ends the transaction around a batch of events. False when received messages could not be
-    /// written: they stay in `unsaved` and are written again with the next batch.
+    /// written: they stay in `unsaved` and are written again with the next batch or `retry_save`.
     pub fn commit(&mut self) -> bool {
         let Some(db) = &self.db else { return true };
         if self.save_failed {
@@ -274,6 +274,21 @@ impl Store {
             self.unsaved.clear();
         }
         !self.save_failed
+    }
+
+    /// Writes the kept messages again without waiting for the helper's next event. None when
+    /// there was nothing to retry.
+    pub fn retry_save(&mut self) -> Option<bool> {
+        if !self.save_failed {
+            return None;
+        }
+        self.db.as_ref()?.begin();
+        Some(self.commit())
+    }
+
+    /// A deleted chat must not come back with the messages still waiting to be written.
+    pub fn forget_unsaved(&mut self, thread: &str) {
+        self.unsaved.retain(|(th, _)| th != thread);
     }
 
     pub fn canonical_thread(&self, th: &str) -> String {
@@ -320,6 +335,9 @@ impl Store {
             return;
         }
         self.merged_threads.insert(from.to_string(), to.to_string());
+        for (thread, _) in self.unsaved.iter_mut().filter(|(thread, _)| thread == from) {
+            *thread = to.to_string();
+        }
         if let Some(request) = self.pending_mutes.remove(from) {
             self.pending_mutes.entry(to.to_string()).or_insert(request);
         }
@@ -683,6 +701,7 @@ impl Store {
                 self.threads.remove(&id);
                 self.messages.remove(&id);
                 self.participants.remove(&id);
+                self.forget_unsaved(&id);
                 if let Some(db) = &self.db {
                     db.delete_thread(&id);
                 }
@@ -1188,6 +1207,9 @@ impl Store {
                 if let Some(db) = &self.db {
                     db.edit_message(&id, &text);
                 }
+                for (_, m) in self.unsaved.iter_mut().filter(|(_, m)| m.id == id) {
+                    m.text = text.clone();
+                }
                 for list in self.messages.values_mut() {
                     if let Some(m) = list.iter_mut().find(|m| m.id == id) {
                         m.text = text.clone();
@@ -1202,6 +1224,10 @@ impl Store {
                 let placeholder = crate::i18n::tr!("Tin nhắn đã bị xóa", "Message deleted");
                 if let Some(db) = &self.db {
                     db.delete_message(&id, placeholder);
+                }
+                self.unsaved.retain(|(_, m)| !m.id.starts_with(&prefix));
+                for (_, m) in self.unsaved.iter_mut().filter(|(_, m)| m.id == id) {
+                    *m = Message { id: id.clone(), sender: std::mem::take(&mut m.sender), text: placeholder.into(), ts: m.ts, system: true, ..Default::default() };
                 }
                 let thumb = format!("{id}~t");
                 self.media.retain(|k, _| k != &id && k != &thumb && !k.starts_with(&prefix));
@@ -1741,6 +1767,33 @@ mod tests {
         assert!(st.commit());
         assert!(stored(&st, "b"));
         assert!(st.unsaved.is_empty());
+        assert!(st.retry_save().is_none());
+    }
+
+    #[test]
+    fn a_retried_write_keeps_what_happened_to_the_message_meanwhile() {
+        let mut st = Store::with_db(Some(Db::open_memory().unwrap()));
+        let db = |st: &Store, sql: &str| st.db.as_ref().unwrap().execute_batch(sql);
+        db(&st, "BEGIN");
+        for id in ["edited", "unsent", "unsent#1", "gone"] {
+            let thread = if id == "gone" { "2" } else { "1" };
+            st.apply(&json!({"type": "message", "thread": thread, "id": id, "sender": "7", "text": "before", "ts": 1_000}));
+        }
+        db(&st, "ROLLBACK");
+        assert!(!st.commit());
+        // the disk is still full when these arrive
+        st.apply(&json!({"type": "edit", "id": "edited", "text": "after"}));
+        st.apply(&json!({"type": "delete", "id": "unsent"}));
+        st.apply(&json!({"type": "deleteThread", "thread": "2"}));
+        st.merge_thread("1", "e:1");
+        // no further event from the helper is needed
+        assert_eq!(st.retry_save(), Some(true));
+        let rows = st.db.as_ref().unwrap().load_messages("e:1", 10);
+        let text = |id: &str| rows.iter().find(|m| m.id == id).map(|m| (m.text.as_str(), m.system));
+        assert_eq!(text("edited"), Some(("after", false)));
+        assert!(text("unsent").is_some_and(|(text, system)| text != "before" && system));
+        assert_eq!(rows.len(), 2);
+        assert!(st.db.as_ref().unwrap().message_ts("gone").is_none());
     }
 
     #[test]

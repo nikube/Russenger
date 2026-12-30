@@ -1590,6 +1590,19 @@ impl App {
         self.store.exited = false;
     }
 
+    /// Shows that received messages could not be written, until they are.
+    fn note_save(&mut self, saved: bool) {
+        let error = tr!(
+            "Không lưu được tin nhắn vào ổ đĩa, sẽ thử lại. Hãy kiểm tra dung lượng trống.",
+            "Could not save messages to disk, trying again. Check the free disk space."
+        );
+        if !saved {
+            self.store.last_error = Some(error.into());
+        } else if self.store.last_error.as_deref() == Some(error) {
+            self.store.last_error = None;
+        }
+    }
+
     fn pump_events(&mut self) {
         let mut evs = Vec::new();
         if let Some(b) = self.backend.as_ref() {
@@ -1682,12 +1695,8 @@ impl App {
                     }
                 }
             }
-            if !self.store.commit() {
-                self.store.last_error = Some(tr!(
-                    "Không lưu được tin nhắn vào ổ đĩa, sẽ thử lại. Hãy kiểm tra dung lượng trống.",
-                    "Could not save messages to disk, trying again. Check the free disk space."
-                ).into());
-            }
+            let saved = self.store.commit();
+            self.note_save(saved);
             if self.unread_list_members.iter().any(|id| !self.store.threads.contains_key(id)) {
                 self.unread_list_members = self.unread_list_members.drain()
                     .map(|id| self.store.canonical_thread(&id))
@@ -2364,6 +2373,7 @@ impl App {
                 self.send_cmd(json!({"cmd": "deleteThread", "thread": th}));
                 self.store.threads.remove(&th);
                 self.store.messages.remove(&th);
+                self.store.forget_unsaved(&th);
                 if let Some(db) = &self.store.db {
                     db.delete_thread(&th);
                 }
@@ -4937,6 +4947,9 @@ impl eframe::App for App {
         if self.memory_checked.elapsed() >= Duration::from_secs(5) {
             cache::trim_image_memory(ctx);
             self.store.release_inactive_history(self.selected.as_deref());
+            if let Some(saved) = self.store.retry_save() {
+                self.note_save(saved);
+            }
             self.memory_checked = Instant::now();
         }
         ctx.request_repaint_after(Duration::from_secs(5));
