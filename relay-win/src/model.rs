@@ -144,6 +144,9 @@ pub struct Store {
     pub contacts: HashMap<String, String>,
     pub avatars: HashMap<String, String>,
     pub threads: HashMap<String, Thread>,
+    /// Requested mute state and deadline. Only server updates are persisted.
+    pub pending_mutes: HashMap<String, (bool, Instant)>,
+    pub mute_error: Option<String>,
     pub messages: HashMap<String, Vec<Message>>,
     /// Thread ID -> sender ID -> time when their typing indicator expires.
     pub typing: HashMap<String, HashMap<String, Instant>>,
@@ -251,12 +254,30 @@ impl Store {
         th.to_string()
     }
 
+    pub fn request_mute(&mut self, id: String, muted: bool) {
+        self.mute_error = None;
+        self.pending_mutes.insert(id, (muted, Instant::now() + Duration::from_secs(30)));
+    }
+
+    pub fn expire_mutes(&mut self, now: Instant) {
+        self.pending_mutes.retain(|id, (_, deadline)| {
+            if now >= *deadline {
+                self.mute_error = Some(id.clone());
+                return false;
+            }
+            true
+        });
+    }
+
     /// Merge a duplicate plain/hybrid thread into its canonical encrypted thread, preserving messages and metadata.
     pub fn merge_thread(&mut self, from: &str, to: &str) {
         if from.is_empty() || to.is_empty() || from == to {
             return;
         }
         self.merged_threads.insert(from.to_string(), to.to_string());
+        if let Some(request) = self.pending_mutes.remove(from) {
+            self.pending_mutes.entry(to.to_string()).or_insert(request);
+        }
         if let Some(senders) = self.typing.remove(from) {
             let merged = self.typing.entry(to.to_string()).or_default();
             for (sender, deadline) in senders {
@@ -583,6 +604,13 @@ impl Store {
                 }
             }
             "exited" => self.exited = true,
+            "muteFailed" => {
+                let id = self.canonical_thread(&s(ev, "thread"));
+                if self.pending_mutes.get(&id).is_some_and(|(want, _)| *want == b(ev, "muted")) {
+                    self.pending_mutes.remove(&id);
+                    self.mute_error = Some(id);
+                }
+            }
             "error" => self.last_error = Some(s(ev, "msg")),
             "sendFailed" => {
                 let (thread, tag, msg) = (s(ev, "thread"), s(ev, "clientTag"), s(ev, "msg"));
@@ -646,6 +674,18 @@ impl Store {
                 let t = self.threads.entry(id.clone()).or_default();
                 t.id = id;
                 t.apply_identity(ev);
+                if let Some(remote_muted) = ev.get("muted").and_then(Value::as_bool) {
+                    t.muted = remote_muted;
+                    if self.pending_mutes.get(&t.id).is_some_and(|(want, _)| *want == remote_muted) {
+                        self.pending_mutes.remove(&t.id);
+                    }
+                    if self.mute_error.as_ref() == Some(&t.id) {
+                        self.mute_error = None;
+                    }
+                    if remote_muted {
+                        self.notifications.retain(|(thread, _, _)| thread != &t.id);
+                    }
+                }
                 if is_partial {
                     if ev.get("name").is_some() {
                         let n = s(ev, "name");
@@ -658,9 +698,6 @@ impl Store {
                         if !p.is_empty() {
                             t.picture = p;
                         }
-                    }
-                    if ev.get("muted").is_some() {
-                        t.muted = b(ev, "muted");
                     }
                     if ev.get("folder").is_some() {
                         t.folder = s(ev, "folder");
@@ -713,9 +750,6 @@ impl Store {
                     if ev_ts > 0.0 {
                         t.last_activity = ev_ts;
                     }
-                }
-                if ev.get("muted").is_some() {
-                    t.muted = b(ev, "muted");
                 }
                 // WhatsApp events do not supply Lightspeed folders.
                 if from_lightspeed {
@@ -1485,6 +1519,48 @@ mod tests {
         st.apply(&json!({"type": "message", "id": "gal#1", "thread": "t1", "sender": "100", "text": "📷 Photo", "ts": 6000.001}));
         st.apply(&json!({"type": "delete", "id": "gal"}));
         assert!(!st.messages["t1"].iter().any(|m| m.id.starts_with("gal")));
+    }
+
+    #[test]
+    fn messenger_confirms_mute_and_remote_unmute_after_restart() {
+        let mut store = Store::with_db(Some(Db::open_memory().unwrap()));
+        store.apply(&json!({"type":"thread", "id":"123", "ttype":2, "name":"Group"}));
+        store.request_mute("123".into(), true);
+        store.apply(&json!({"type":"thread", "id":"123", "folder":"inbox", "muted":false}));
+        assert!(!store.threads["123"].muted);
+        assert!(store.pending_mutes.contains_key("123"));
+        store.apply(&json!({"type":"thread", "id":"e:123", "partial":true, "muted":true}));
+        assert!(store.pending_mutes.is_empty());
+        let mut store = Store::with_db(store.db.take());
+        store.self_id = "self".into();
+        assert!(store.threads["e:123"].muted);
+        let message = |id, ts| json!({"type":"message", "id":id, "thread":"e:123",
+            "sender":"other", "text":"hello", "ts":ts, "live":true});
+        store.apply(&message("silent", 1000));
+        assert!(store.notifications.is_empty());
+        store.apply(&json!({"type":"thread", "id":"e:123", "partial":true, "muted":false}));
+        store.apply(&message("visible", 3000));
+        assert_eq!(store.notifications.len(), 1);
+        assert!(!Store::with_db(store.db.take()).threads["e:123"].muted);
+    }
+
+    #[test]
+    fn rejected_or_unconfirmed_mute_keeps_server_state() {
+        let mut store = Store::with_db(None);
+        store.apply(&json!({"type":"thread", "id":"123", "muted":true}));
+        store.request_mute("123".into(), false);
+        store.apply(&json!({"type":"muteFailed", "thread":"123", "muted":false}));
+        assert!(store.threads["123"].muted);
+        assert!(store.pending_mutes.is_empty());
+        assert!(store.mute_error.is_some());
+        store.request_mute("123".into(), false);
+        store.expire_mutes(Instant::now() + Duration::from_secs(31));
+        assert!(store.threads["123"].muted);
+        assert!(store.pending_mutes.is_empty());
+        assert!(store.mute_error.is_some());
+        store.apply(&json!({"type":"thread", "id":"123", "muted":false}));
+        assert!(!store.threads["123"].muted);
+        assert!(store.mute_error.is_none());
     }
 
     #[test]

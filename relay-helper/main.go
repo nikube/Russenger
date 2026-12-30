@@ -1088,6 +1088,8 @@ func processTable(tbl *table.LSTable, live bool) {
 		}
 		metaMu.Lock()
 		id, jid, encrypted := resolveThreadLocked(rawKey)
+		// A pre-cutover history row must not overwrite the encrypted chat's settings.
+		historyOnly := cutoverOpenToE2EE[rawKey] != 0 && rawKey != jid && hybridJIDToFB[jid] != rawKey
 		isGrp := e2eeGroups[fmtID(jid)] || isGroupThreadType(ttype)
 		metaMu.Unlock()
 
@@ -1110,8 +1112,10 @@ func processTable(tbl *table.LSTable, live bool) {
 			"folder":       folder,
 			"ttype":        int64(ttype),
 			"parent":       fmtID(parentKey),
-			"muted":        muteExp != 0 && (muteExp < 0 || muteExp > now),
 			"e2ee":         encrypted,
+		}
+		if !historyOnly {
+			ev["muted"] = muteExp < 0 || muteExp > now
 		}
 		if encrypted {
 			if isGrp && !isGroupThreadType(ttype) {
@@ -1612,28 +1616,51 @@ func sendReaction(threadStr, msgID, emoji string, fromMe bool) {
 	}
 }
 
-// setMute mutes (forever) or unmutes a conversation.
-func setMute(threadStr string, muted bool) {
-	tid := toInt64(strings.TrimPrefix(threadStr, "e:"))
-	if tid == 0 || client == nil {
-		return
+func muteTask(threadStr string, muted bool) (*socket.MuteThreadTask, error) {
+	tid, err := strconv.ParseInt(strings.TrimPrefix(threadStr, "e:"), 10, 64)
+	if err != nil || tid == 0 {
+		return nil, errors.New("invalid mute thread ID")
 	}
-	var expire int64 // 0 = unmute
-	if muted {
-		expire = 9223372036854775807 // max int64 → mute forever
-	}
-	target := tid
-	sg := syncGroupFor(tid)
+	target, sg := tid, syncGroupFor(tid)
 	if strings.HasPrefix(threadStr, "e:") {
 		if fbKey := getHybridFBKey(tid); fbKey != 0 {
-			target = fbKey
-			sg = 95
+			target, sg = fbKey, 95
 		}
 	}
-	task := &socket.MuteThreadTask{ThreadKey: target, MailboxType: 0, MuteExpireTimeMS: expire, SyncGroup: sg}
-	if _, err := runTasks(context.Background(), task); err != nil {
+	task := &socket.MuteThreadTask{ThreadKey: target, SyncGroup: sg}
+	if muted {
+		task.MuteExpireTimeMS = -1 // Messenger's indefinite mute. Zero clears it.
+	}
+	return task, nil
+}
+
+func sendMute(ctx context.Context, thread string, muted bool) error {
+	task, err := muteTask(thread, muted)
+	if err != nil {
+		return err
+	}
+	tbl, err := executeTasks(ctx, task)
+	if err != nil {
+		return err
+	}
+	if tbl == nil {
+		return errors.New("missing mute response")
+	}
+	if len(tbl.LSHandleFailedTask) > 0 {
+		return fmt.Errorf("mute rejected: %s", tbl.LSHandleFailedTask[0].Message)
+	}
+	// The matching thread setting may arrive here or in a later sync.
+	processTable(tbl, false)
+	client.PostHandlePublishResponse(tbl)
+	return nil
+}
+
+func setMute(thread string, muted bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := sendMute(ctx, thread, muted); err != nil {
 		log.Warn().Err(err).Msg("mute failed")
-		emit(map[string]any{"type": "error", "msg": "mute: " + err.Error()})
+		emit(map[string]any{"type": "muteFailed", "thread": thread, "muted": muted})
 	}
 }
 

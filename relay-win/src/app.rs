@@ -2331,12 +2331,10 @@ impl App {
                 self.mention_dismissed_at = None;
             }
             Action::Mute { thread, muted } => {
-                self.send_cmd(json!({"cmd": "mute", "thread": thread, "muted": muted}));
-                if let Some(t) = self.store.threads.get_mut(&thread) {
-                    t.muted = muted;
-                    if let Some(db) = &self.store.db {
-                        db.save_thread(t);
-                    }
+                if self.dispatch_cmd(json!({"cmd": "mute", "thread": thread, "muted": muted})).is_ok() {
+                    self.store.request_mute(thread, muted);
+                } else {
+                    self.store.mute_error = Some(thread);
                 }
             }
             Action::DeleteThread(th) => {
@@ -2871,6 +2869,13 @@ impl App {
     }
 
     fn status_text(&self) -> String {
+        if let Some(id) = &self.store.mute_error {
+            let name = self.store.threads.get(id).map(|t| &t.name).unwrap_or(id);
+            return tr!("⚠ Messenger chưa xác nhận cài đặt thông báo cho {name}. Hãy thử lại.", "⚠ Messenger did not confirm notification settings for {name}. Try again." ;);
+        }
+        if !self.store.pending_mutes.is_empty() {
+            return tr!("Đang đồng bộ thông báo với Messenger…", "Syncing notification settings with Messenger…").into();
+        }
         if let Some(e) = &self.store.last_error {
             return format!("⚠ {e}");
         }
@@ -3164,7 +3169,7 @@ impl App {
                             }
                             resp.context_menu(|ui| {
                                 let label = if t.muted { tr!("Bật thông báo", "Unmute notifications") } else { tr!("Tắt thông báo", "Mute notifications") };
-                                if ui.button(label).clicked() {
+                                if ui.add_enabled(!self.store.pending_mutes.contains_key(&t.id), egui::Button::new(label)).clicked() {
                                     actions.push(Action::Mute { thread: t.id.clone(), muted: !t.muted });
                                     ui.close_menu();
                                 }
@@ -3381,7 +3386,9 @@ impl App {
                 });
 
             // ----- composer -----
-            egui::TopBottomPanel::bottom("composer")
+            let min_row_h = (38.0 * theme::text_scale(ui).max(1.0)).round();
+            egui::TopBottomPanel::bottom("composer_panel")
+                .default_height(min_row_h + 16.0)
                 .frame(egui::Frame::new().fill(p.sidebar).inner_margin(Margin::symmetric(12, 8)))
                 .show_inside(ui, |ui| {
                     let failed_count = self.send_drafts.failed.iter()
@@ -3403,7 +3410,6 @@ impl App {
                         self.compose_bar(ui, p, tr!("Sửa tin nhắn", "Edit message"), preview_excerpt(&self.input, 90), &mut actions);
                     }
                     let height_id = ui.id().with("composer_row_height");
-                    let min_row_h = (38.0 * theme::text_scale(ui).max(1.0)).round();
                     let row_height = if self.input.is_empty() {
                         min_row_h
                     } else {
@@ -4005,15 +4011,13 @@ impl App {
             } else {
                 None
             };
-            let mut content_top = 0.0_f32;
             let out = egui::ScrollArea::vertical()
                 .id_salt(&th_id)
                 .horizontal_scroll_offset(0.0)
                 .stick_to_bottom(jump.is_none())
                 .animated(false)
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
-                content_top = ui.min_rect().top();
+                .show_viewport(ui, |ui, viewport| {
                 let lane = ui.max_rect().x_range();
                 ui.add_space(8.0);
                 ui.vertical_centered(|ui| {
@@ -4117,15 +4121,14 @@ impl App {
                 if want_bottom {
                     ui.scroll_to_cursor(Some(Align::BOTTOM));
                 }
+                viewport.min.y
             });
 
-            // The end of the list is only known once it has been laid out. When this pass drew it
-            // at another offset (chat just opened, a picture changed height), lay the frame out
-            // again instead of showing it and jumping on the next one.
-            if want_bottom && (out.inner_rect.top() - content_top - out.state.offset.y).abs() > 1.0 {
-                ctx.request_discard("chat follows its newest message");
+            // ScrollArea resolves the bottom offset after painting. Repaint at that
+            // offset before presenting the frame, without interfering with manual scroll.
+            if want_bottom && !user_scrolled && (out.state.offset.y - out.inner).abs() > 0.5 {
+                ctx.request_discard("Align chat to the measured bottom");
             }
-
             if ctx.will_discard() {
                 if self.scroll_to_message.is_none() {
                     self.scroll_to_message = saved_jump;
@@ -4867,6 +4870,7 @@ impl eframe::App for App {
         }
         self.pump_session_verification();
         self.pump_events();
+        self.store.expire_mutes(Instant::now());
         if self.memory_checked.elapsed() >= Duration::from_secs(5) {
             cache::trim_image_memory(ctx);
             self.store.release_inactive_history(self.selected.as_deref());
@@ -5163,6 +5167,39 @@ mod mention_tests {
         let tall = center_square_uv(Vec2::new(100.0, 400.0));
         assert_eq!((tall.min.x, tall.max.x), (0.0, 1.0));
         assert!((tall.min.y - 0.375).abs() < 1e-5 && (tall.max.y - 0.625).abs() < 1e-5);
+    }
+
+    #[test]
+    fn opening_long_chats_shows_the_latest_message_on_the_first_frame() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        theme::apply(&ctx, false);
+        let mut app = test_app(ctx.clone(), Store::default());
+        app.store.self_id = "me".into();
+        for id in ["100", "101"] {
+            app.store.apply(&json!({"type":"thread", "id":id, "name":"Chat"}));
+            app.store.ensure_loaded(id);
+            for i in 0..40 {
+                app.store.apply(&json!({"type":"message", "thread":id, "id":format!("{id}-{i}"),
+                    "text":format!("line {i}"), "sender":"me", "ts":1000+i}));
+            }
+            app.handle(Action::Select(id.into()));
+            let frame = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                ..Default::default()
+            };
+            let mut last_y = || {
+                let out = ctx.run(frame(), |ctx| app.draw_main(ctx));
+                out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "line 39" && shape.clip_rect.contains(t.pos) => Some(t.pos.y),
+                    _ => None,
+                })
+            };
+            let first = last_y();
+            let second = last_y();
+            assert!(second.is_some(), "latest message missing after layout");
+            assert_eq!(first, second);
+        }
     }
 
     #[test]
