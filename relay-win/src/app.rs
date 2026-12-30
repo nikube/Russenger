@@ -2657,9 +2657,14 @@ impl App {
                 };
                 let send = egui::Button::new(RichText::new(send_label).strong().color(Color32::WHITE))
                     .fill(p.bubble_out).corner_radius(8).min_size(Vec2::new(118.0, 42.0));
-                let send = ui.add_enabled(recipient.is_some(), send).clicked();
-                cancel = ui.add_sized([88.0, 42.0], egui::Button::new(tr!("Hủy", "Cancel")).corner_radius(8)).clicked();
-                send
+                let send = ui.add_enabled(recipient.is_some(), send);
+                let cancel_button = ui.add_sized([88.0, 42.0], egui::Button::new(tr!("Hủy", "Cancel")).corner_radius(8));
+                // Enter sends, and never reaches a draft left in the composer behind the dialog
+                if !send.has_focus() && !cancel_button.has_focus() {
+                    send.request_focus();
+                }
+                cancel = cancel_button.clicked();
+                send.clicked()
             }).inner
         });
         let send = dialog.inner;
@@ -2668,6 +2673,7 @@ impl App {
             return;
         }
         let Some(outgoing) = self.outgoing.take() else { return };
+        self.focus_input = true;
         for (path, temp) in outgoing.files {
             if send {
                 self.send_file(&outgoing.thread, &path);
@@ -5294,6 +5300,47 @@ mod mention_tests {
         assert!(app.is_playing("100", "v"));
         assert!(click_text(&mut app, &ctx, tr!("✕ Đóng video", "✕ Close video")));
         assert!(app.playing.is_none());
+    }
+
+    #[test]
+    fn enter_confirms_the_files_and_leaves_the_draft_alone() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        theme::apply(&ctx, false);
+        let mut app = test_app(ctx.clone(), Store::default());
+        app.store.self_id = "me".into();
+        app.store.apply(&json!({"type":"thread", "id":"100", "name":"Chat"}));
+        app.store.ensure_loaded("100");
+        app.handle(Action::Select("100".into()));
+        app.input = "draft".into();
+        app.focus_input = true;
+        let mut frame = |app: &mut App, key: Option<egui::Key>| {
+            let events = key.into_iter().flat_map(|key| [true, false].map(|pressed| egui::Event::Key {
+                key, physical_key: None, pressed, repeat: false, modifiers: Default::default(),
+            })).collect();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                app.draw_main(ctx);
+                app.draw_outgoing(ctx);
+            });
+        };
+        for (key, sent) in [(egui::Key::Escape, 0), (egui::Key::Enter, 1)] {
+            for _ in 0..3 {
+                frame(&mut app, None);
+            }
+            app.outgoing = Some(OutgoingFiles { thread: "100".into(), files: vec![("file.pdf".into(), false)] });
+            for _ in 0..3 {
+                frame(&mut app, None);
+            }
+            frame(&mut app, Some(key));
+            assert!(app.outgoing.is_none(), "{key:?}");
+            assert_eq!(app.store.messages["100"].len(), sent, "{key:?}");
+            assert_eq!(app.input, "draft");
+        }
     }
 
     #[test]
