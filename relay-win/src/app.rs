@@ -1490,6 +1490,7 @@ impl App {
     fn wipe_account_data(&mut self) -> std::io::Result<()> {
         notify::clear_notifications();
         self.backend = None; // stops the helper so its files can be removed
+        self.playing = None; // its web view keeps the profile folder below open
         let d = vault::data_dir();
         // the Windows call window's browser profile holds the old account's Facebook session
         let _ = std::fs::remove_dir_all(d.join("webview-call"));
@@ -1577,6 +1578,7 @@ impl App {
         self.set_reauth_required(true);
         vault::clear_cookies();
         self.cookies = None;
+        self.playing = None; // it was opened with the session that just ended
         self.backend = None;
         self.reconnect_at = None;
         self.retry = 0;
@@ -2424,7 +2426,17 @@ impl App {
             Action::PlayInline { thread, id, target } => {
                 // attached videos play from the cached copy when there is one
                 let target = match target {
-                    crate::inline::Target::Media(source) => crate::inline::Target::Media(cache::video_target(&source)),
+                    crate::inline::Target::Media(source) => {
+                        // our own upload still points at the file it was sent from
+                        let own_file = !source.starts_with("http") && self.store.messages.get(&thread)
+                            .and_then(|list| list.iter().find(|m| m.id == id))
+                            .is_some_and(|m| m.upload.is_some() || (!m.sender.is_empty() && m.sender == self.store.self_id));
+                        let source = cache::video_target(&source);
+                        if !own_file && !cache::playable(&source) {
+                            return notify::play(&source);
+                        }
+                        crate::inline::Target::Media(source)
+                    }
                     page => page,
                 };
                 self.playing_rect.set(None);

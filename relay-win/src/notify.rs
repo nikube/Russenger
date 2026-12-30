@@ -293,21 +293,9 @@ pub fn test_notification(_ctx: &eframe::egui::Context) {
 
 /// Play a video or audio file/URL in the small built-in player window.
 pub fn play(target: &str) {
-    // only Meta's media hosts play in the built-in WebView; any other link goes to the browser
-    if target.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("http")) {
-        if !crate::cache::meta_media_url(target) {
-            return open_url(target);
-        }
-    } else {
-        // anything else must be a file this app saved itself: a message must never make the
-        // player open another local file, a file:// URL or a network share
-        let inside = |dir: std::path::PathBuf| match (std::path::Path::new(target).canonicalize(), dir.canonicalize()) {
-            (Ok(file), Ok(dir)) => file.is_file() && file.starts_with(dir),
-            _ => false,
-        };
-        if !(inside(crate::cache::cache_dir()) || inside(crate::cache::e2ee_dir())) {
-            return;
-        }
+    // any other web link goes to the browser; open_url ignores what is not one
+    if !crate::cache::playable(target) {
+        return open_url(target);
     }
     let player = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("russenger-player.exe")));
     match player.filter(|p| p.exists()) {

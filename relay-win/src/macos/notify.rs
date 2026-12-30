@@ -194,6 +194,10 @@ pub fn call(thread_url: &str, video: bool, cookies: &str) -> bool {
 
 pub fn play(target: &str) {
     if let Some(url) = web_url(target) {
+        // only Meta's media hosts play in the built-in web view
+        if !crate::cache::meta_media_url(target) {
+            return open_url(target);
+        }
         if let Some(exe) = crate::paths::sibling_executable("russenger-player") {
             let mut command = Command::new(exe);
             command.env(crate::i18n::ENV, crate::i18n::current().code()).arg(url);

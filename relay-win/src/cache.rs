@@ -726,6 +726,42 @@ pub fn meta_media_url(u: &str) -> bool {
         && [".fbcdn.net", ".fbsbx.com"].iter().any(|s| host.len() > s.len() && host.ends_with(s))
 }
 
+/// May the app play this itself? Only Meta's media links and files this app saved: a message must
+/// never make a player open another local file, a file:// URL or a network share.
+pub fn playable(target: &str) -> bool {
+    meta_media_url(target) || saved_in(target, &cache_dir()) || saved_in(target, &e2ee_dir())
+}
+
+fn saved_in(target: &str, dir: &Path) -> bool {
+    // looking a share up already contacts its server, so those stop here
+    if target.starts_with(['\\', '/']) && target[1..].starts_with(['\\', '/']) {
+        return false;
+    }
+    match (Path::new(target).canonicalize(), dir.canonicalize()) {
+        (Ok(file), Ok(dir)) => file.is_file() && file.starts_with(dir),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_files_saved_by_the_app_are_playable() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("media");
+    std::fs::create_dir(&dir).unwrap();
+    let (inside, outside) = (dir.join("a.mp4"), root.path().join("b.mp4"));
+    std::fs::write(&inside, b"x").unwrap();
+    std::fs::write(&outside, b"x").unwrap();
+    let saved = |p: &Path| saved_in(&p.to_string_lossy(), &dir);
+    assert!(saved(&inside));
+    assert!(!saved(&outside));
+    assert!(!saved(&dir.join("..").join("b.mp4")));
+    assert!(!saved(&dir));
+    for bad in ["\\\\host\\share\\a.mp4", "//host/share/a.mp4", "file:///a.mp4", "https://evil.example/a.mp4", ""] {
+        assert!(!saved_in(bad, &dir), "{bad}");
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn meta_media_url_rejects_other_hosts() {
