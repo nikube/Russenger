@@ -1025,6 +1025,17 @@ struct RowMeta {
 
 /// Group consecutive messages: same sender, same day, < 5 min apart, not system.
 /// The round play button over a video's picture.
+/// Points scrolled per wheel notch. egui uses a fixed 40; this follows the "lines to scroll"
+/// setting of Windows (3 by default), at the height per line browsers use.
+#[cfg(windows)]
+fn wheel_line_height() -> f32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWHEELSCROLLLINES};
+    let mut lines: u32 = 3;
+    unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&mut lines as *mut u32).cast(), 0) };
+    // "one screen at a time" is reported as u32::MAX
+    lines.clamp(1, 20) as f32 * 100.0 / 3.0
+}
+
 fn paint_play(ui: &egui::Ui, center: egui::Pos2) {
     ui.painter().circle_filled(center, 22.0, Color32::from_black_alpha(160));
     let tip = |x: f32, y: f32| center + Vec2::new(x, y);
@@ -1056,6 +1067,8 @@ impl App {
         i18n::set(Language::from_code(language.as_deref().unwrap_or("vi")));
         let dark = db.as_ref().and_then(|d| d.get_setting("theme")).map(|t| t != "light").unwrap_or(true);
         theme::apply(&cc.egui_ctx, dark);
+        #[cfg(windows)]
+        cc.egui_ctx.options_mut(|options| options.line_scroll_speed = wheel_line_height());
         let text_scale = db
             .as_ref()
             .and_then(|d| d.get_setting("text_scale"))
@@ -4311,7 +4324,8 @@ impl App {
                     let base = texture.size * fit;
 
                     let (scroll, pinch) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
-                    let factor = (scroll * 0.0025).exp() * pinch;
+                    // one notch zooms the same whatever the scroll speed (0.1 = 40 points at 0.0025)
+                    let factor = (scroll / ctx.options(|options| options.line_scroll_speed) * 0.1).exp() * pinch;
                     if (factor - 1.0).abs() > 1e-4 {
                         if let Some(p) = ctx.pointer_hover_pos() {
                             // keep the point under the cursor fixed while zooming
