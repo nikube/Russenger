@@ -5243,6 +5243,72 @@ mod mention_tests {
         assert!((tall.min.y - 0.375).abs() < 1e-5 && (tall.max.y - 0.625).abs() < 1e-5);
     }
 
+    /// Draws the chat and clicks the text; false when it is not on screen.
+    fn click_text(app: &mut App, ctx: &egui::Context, wanted: &str) -> bool {
+        let mut at = None;
+        let start = ctx.input(|input| input.time) + 1.0;
+        for step in 0..8 {
+            let events = match (at, step) {
+                (Some(pos), 4) => vec![egui::Event::PointerMoved(pos)],
+                (Some(pos), 5 | 6) => vec![egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed: step == 5, modifiers: Default::default(),
+                }],
+                _ => Vec::new(),
+            };
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                time: Some(start + f64::from(step) * 0.05),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| app.draw_main(ctx));
+            if step == 3 {
+                at = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == wanted => Some(t.pos + t.galley.size() * 0.5),
+                    _ => None,
+                });
+            }
+        }
+        at.is_some()
+    }
+
+    #[test]
+    fn buttons_inside_a_bubble_receive_their_clicks() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        theme::apply(&ctx, false);
+        let mut app = test_app(ctx.clone(), Store::default());
+        app.store.self_id = "me".into();
+        app.store.apply(&json!({"type":"thread", "id":"100", "name":"Chat"}));
+        app.store.ensure_loaded("100");
+        app.handle(Action::Select("100".into()));
+
+        app.store.add_upload_echo("100", "u1", "file.pdf", "file", "file.pdf");
+        app.store.fail_upload("100", "u1", "failed");
+        assert!(click_text(&mut app, &ctx, tr!("Xóa", "Remove")));
+        assert!(app.store.messages["100"].is_empty());
+
+        app.store.apply(&json!({"type":"message", "thread":"100", "id":"v", "sender":"me", "ts":1000,
+            "text":"https://www.youtube.com/watch?v=abc"}));
+        assert!(click_text(&mut app, &ctx, tr!("▶ Phát video", "▶ Play video")));
+        assert!(app.is_playing("100", "v"));
+        assert!(click_text(&mut app, &ctx, tr!("✕ Đóng video", "✕ Close video")));
+        assert!(app.playing.is_none());
+    }
+
+    #[test]
+    fn an_attached_video_from_elsewhere_does_not_play_in_the_chat() {
+        let mut app = test_app(egui::Context::default(), Store::default());
+        app.store.self_id = "me".into();
+        let mut play = |source: &str| {
+            app.playing = None;
+            app.handle(Action::PlayInline { thread: "100".into(), id: "v".into(), target: crate::inline::Target::Media(source.into()) });
+            app.playing.is_some()
+        };
+        assert!(!play("C:/Users/someone/secret.html"));
+        assert!(!play("//host/share/a.mp4"));
+    }
+
     #[test]
     fn opening_long_chats_shows_the_latest_message_on_the_first_frame() {
         let ctx = egui::Context::default();
@@ -5329,7 +5395,8 @@ mod mention_tests {
     fn a_long_status_message_does_not_widen_the_chat_list() {
         let ctx = egui::Context::default();
         crate::install_fonts(&ctx);
-        let mut store = Store { ready: true, ..Default::default() };
+        let mut store = Store::default();
+        store.ready = true;
         store.last_error = Some("E2EE send: failed to get device list: failed to send usync query".repeat(3));
         let mut app = test_app(ctx.clone(), store);
         let mut chat_left = 0.0;

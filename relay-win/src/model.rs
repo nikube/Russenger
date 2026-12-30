@@ -1824,12 +1824,14 @@ mod tests {
         let mut store = Store::with_db(store.db.take());
         store.self_id = "self".into();
         assert!(store.threads["e:123"].muted);
-        let message = |id, ts| json!({"type":"message", "id":id, "thread":"e:123",
+        // old messages never notify
+        let now = chrono::Utc::now().timestamp_millis();
+        let message = |id, ts: i64| json!({"type":"message", "id":id, "thread":"e:123",
             "sender":"other", "text":"hello", "ts":ts, "live":true});
-        store.apply(&message("silent", 1000));
+        store.apply(&message("silent", now));
         assert!(store.notifications.is_empty());
         store.apply(&json!({"type":"thread", "id":"e:123", "partial":true, "muted":false}));
-        store.apply(&message("visible", 3000));
+        store.apply(&message("visible", now + 2000));
         assert_eq!(store.notifications.len(), 1);
         assert!(!Store::with_db(store.db.take()).threads["e:123"].muted);
     }
