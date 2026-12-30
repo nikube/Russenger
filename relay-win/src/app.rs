@@ -5053,10 +5053,8 @@ impl eframe::App for App {
                     });
             }
             if !files.is_empty() {
-                // dropped files go straight into the chat
-                for path in files {
-                    self.send_file(&thread, &path);
-                }
+                // ask first: a file dropped on the wrong chat cannot be taken back
+                self.outgoing = Some(OutgoingFiles { thread, files: files.into_iter().map(|path| (path, false)).collect() });
             } else {
                 #[cfg(windows)]
                 {
